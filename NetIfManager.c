@@ -1,11 +1,13 @@
 /*
 ** NetIfManager.c
 ** MUI 3.8 Application for AmigaOS
-** Compiler : SAS/C 6.x
+** Compiler : SAS/C 6.x or GCC (m68k-amigaos)
 **
-** Build:
+** Build (SAS/C):
 **   sc NOSTKCHK DATA=NEAR INCLUDEDIR=MUI:Developer/C/Include NetIfManager.c
 **   slink FROM LIB:c.o NetIfManager.o TO NetIfManager LIB LIB:amiga.lib NOICONS
+**
+** Build (GCC): make   (see Makefile)
 */
 
 #include <exec/types.h>
@@ -20,8 +22,12 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/intuition.h>
+#ifdef __SASC
 #include <clib/muimaster_protos.h>
 #include <pragmas/muimaster_pragmas.h>
+#else
+#include <proto/muimaster.h>
+#endif
 #include <clib/alib_protos.h>
 
 #include <string.h>
@@ -319,7 +325,6 @@ BOOL BuildApp(void)
     Object *title_text;
     Object *hbar1;
     Object *hbar2;
-    Object *spacer;
     Object *hgrp_buttons;
     Object *vgrp_main;
 
@@ -763,9 +768,9 @@ int main(int argc, char **argv)
                 ScanDirectory(lst_devs, PATH_DEVS);
                 UpdateDevsButtons();
                 set(txt_storage_sel, MUIA_Text_Contents,
-                    "\33c(no selection)");
+                    (ULONG)"\33c(no selection)");
                 set(txt_devs_sel, MUIA_Text_Contents,
-                    "\33c(no selection)");
+                    (ULONG)"\33c(no selection)");
                 break;
 
             case ID_STORAGE_LIST:
@@ -790,7 +795,7 @@ int main(int argc, char **argv)
                         sprintf(buf, "\33c\33b%s", entry);
 
                     set(txt_storage_sel,
-                        MUIA_Text_Contents, buf);
+                        MUIA_Text_Contents, (ULONG)buf);
                 }
                 break;
             }
@@ -817,7 +822,7 @@ int main(int argc, char **argv)
                         sprintf(buf, "\33c\33b%s", entry);
 
                     set(txt_devs_sel,
-                        MUIA_Text_Contents, buf);
+                        MUIA_Text_Contents, (ULONG)buf);
                 }
                 break;
             }
@@ -834,7 +839,7 @@ int main(int argc, char **argv)
                     ScanDirectory(lst_devs, PATH_DEVS);
                     UpdateDevsButtons();
                     set(txt_devs_sel, MUIA_Text_Contents,
-                        "\33c(no selection)");
+                        (ULONG)"\33c(no selection)");
                 }
                 break;
             }
@@ -851,7 +856,7 @@ int main(int argc, char **argv)
                     ScanDirectory(lst_devs, PATH_DEVS);
                     UpdateDevsButtons();
                     set(txt_devs_sel, MUIA_Text_Contents,
-                        "\33c(no selection)");
+                        (ULONG)"\33c(no selection)");
                 }
                 break;
             }
