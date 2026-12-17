@@ -7,7 +7,7 @@
 
 CC      = m68k-amigaos-gcc
 CFLAGS  = -O2 -noixemul -m68020 -Wall -Wno-pointer-sign
-LDFLAGS = -noixemul
+LDFLAGS =
 LIBS    = -lmui -lamiga
 
 PROGRAM = NetIfManager
