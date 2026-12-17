@@ -1,882 +1,1048 @@
 /*
-** NetIfManager.c
-** MUI 3.8 Application for AmigaOS
+** NetIfManager.c - Network Interface Manager for Roadshow (AmigaOS 3.x, MUI 3.8)
 ** Compiler : GCC 6.5 (m68k-amigaos)
+** Build    : make   (see Makefile)
 **
-** Build: make   (see Makefile)
+** Lists the interface files of SYS:Storage/NetInterfaces and DEVS:NetInterfaces: Add copies a file (and its icon)
+** into DEVS:, Delete removes it, Edit opens EditInterface built in (General and Advanced tabs, Save and Cancel) on
+** DEVS:NetInterfaces/<name>, DEVS:Internet/routes and DEVS:Internet/name_resolution, with the live DHCP values
+** from ShowNetStatus. C:EditInterface is no longer needed.
+**
+** The code between the two "shared with the UniPrefs module" markers is the UniPrefs NetIfManager module's
+** (modules/Other/NetIfManager, module 0.5) as it is: keep both in step.
+**
+** EditInterface 1.2 bugs not copied: 1 Save dropped every line it does not know (other keywords of the interface
+** file, other routes, other name_resolution lines, a 4th nameserver): kept here, after the known ones; 2 lines
+** over 511 characters read in pieces (whole lines here); 3 a failed write (fclose) not detected (checked here).
 */
 
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
 #include <exec/types.h>
 #include <exec/memory.h>
 #include <dos/dos.h>
-#include <dos/dosextens.h>
+#include <dos/dostags.h>
 #include <intuition/intuition.h>
 #include <libraries/gadtools.h>
 #include <libraries/mui.h>
-#include <utility/tagitem.h>
-
+#include <utility/hooks.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/intuition.h>
 #include <proto/muimaster.h>
+#include <proto/utility.h>
 #include <clib/alib_protos.h>
 
-#include <string.h>
-#include <stdio.h>
-
-/* MAKE_ID macro */
 #ifndef MAKE_ID
 #define MAKE_ID(a,b,c,d) ((ULONG)(a)<<24|(ULONG)(b)<<16|(ULONG)(c)<<8|(ULONG)(d))
 #endif
 
-static const char VersionTag[] =
-    "$VER: NetIfManager 1.2 (08.02.2026) Renaud Schweingruber";
+#define NIM_VERSION "1.3"
+static const char VersionTag[] = "$VER: NetIfManager " NIM_VERSION " (17.12.2026) Renaud Schweingruber";
 
 struct Library *MUIMasterBase = NULL;
-extern struct DosLibrary *DOSBase;
-extern struct IntuitionBase *IntuitionBase;
 
-enum
+/* ---- what the module gets from the UniPrefs SDK (kit.h, io.h) ---------------------------------------------- */
+
+typedef unsigned char u8;
+typedef unsigned int  u32;
+
+#define HOOK(name) static LONG name(register struct Hook *h __asm("a0"), register Object *o __asm("a2"), \
+                                    register ULONG *args __asm("a1"))
+#define HOOKDEF(var, fn) static struct Hook var = { { NULL, NULL }, (APTR)fn, NULL, NULL }
+
+static Object *app, *win;
+
+/* the whole file into a malloc'd buffer; 1 = ok */
+static int io_load(const char *path, u8 **buf, u32 *len)
 {
-    ID_ABOUT = 1,
-    ID_QUIT,
-    ID_REFRESH,
-    ID_STORAGE_LIST,
-    ID_DEVS_LIST,
-    ID_ADD,
-    ID_DELETE,
-    ID_EDIT
-};
+    BPTR fh = Open((STRPTR)path, MODE_OLDFILE);
+    LONG size, got;
+    if (!fh) return 0;
+    Seek(fh, 0, OFFSET_END);
+    size = Seek(fh, 0, OFFSET_BEGINNING);
+    if (size < 0) { Close(fh); return 0; }
+    *buf = malloc(size ? size : 1);
+    if (!*buf) { Close(fh); return 0; }
+    got = size ? Read(fh, *buf, size) : 0;
+    Close(fh);
+    if (got != size) { free(*buf); return 0; }
+    *len = (u32)size;
+    return 1;
+}
 
-#define PATH_STORAGE  "SYS:Storage/NetInterfaces"
-#define PATH_DEVS     "DEVS:NetInterfaces"
-#define PATH_COPY_SRC "SYS:Storage/NetInterfaces"
+#define PATH_STORAGE "SYS:Storage/NetInterfaces"
+#define PATH_DEVS    "DEVS:NetInterfaces"
 
-/* Globals for GUI objects */
-static Object *app;
-static Object *window;
-static Object *lst_storage;
-static Object *lst_devs;
-static Object *txt_storage_sel;
-static Object *txt_devs_sel;
-static Object *btn_refresh;
-static Object *btn_quit;
-static Object *btn_add;
-static Object *btn_delete;
-static Object *btn_edit;
-static BOOL editif_exists = FALSE;
+/* ==== shared with the UniPrefs module: begin ================================================================= */
 
-static struct NewMenu MenuData[] =
+/* ---- EditInterface's reader and writer (pure: tested on the PC) ---------------------------------------------- */
+
+#define EIF_VER  "EditInterface 1.3"    /* the header line written: 1.2's, one up for the kept lines */
+#define EIF_STR  256                     /* MAX_STR */
+#define EIF_KEEP 2048                    /* the lines kept of one file */
+
+enum { EIF_STATIC, EIF_DHCP, EIF_AUTO, EIF_FASTAUTO };
+enum { EIF_FLT_NONE, EIF_FLT_LOCAL, EIF_FLT_IPANDARP, EIF_FLT_EVERYTHING };
+
+typedef struct {                          /* struct InterfaceConfig and struct NetworkConfig */
+    char device[EIF_STR];
+    long unit;
+    char address[EIF_STR], netmask[EIF_STR];
+    int configure, debug;
+    long ipreq, wreq;
+    int filter, initdelay;
+    char gateway[EIF_STR], dns[3][EIF_STR], domain[EIF_STR];
+    int live;                             /* g_IsLive */
+    char keep_if[EIF_KEEP], keep_rt[EIF_KEEP], keep_ns[EIF_KEEP];   /* bug 1: the lines it does not know */
+} EifCfg;
+
+static int eif_ieq(const char *a, const char *b)          /* stricmp() == 0 */
 {
-    {NM_TITLE, "Project",    0,   0, 0, 0},
-    {NM_ITEM,  "About...",   "?", 0, 0, (APTR)ID_ABOUT},
-    {NM_ITEM,  NM_BARLABEL,  0,   0, 0, 0},
-    {NM_ITEM,  "Refresh",    "R", 0, 0, (APTR)ID_REFRESH},
-    {NM_ITEM,  NM_BARLABEL,  0,   0, 0, 0},
-    {NM_ITEM,  "Quit",       "Q", 0, 0, (APTR)ID_QUIT},
-    {NM_END,   NULL,          0,   0, 0, 0}
-};
+    for (; *a && *b; a++, b++) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return !*a && !*b;
+}
 
-/*---------------------------------------------------------------*/
-/* GetDeviceName - read device= value from interface file        */
-/*---------------------------------------------------------------*/
-
-BOOL GetDeviceName(const char *ifname, const char *dir, char *devname, LONG maxlen)
+static int eif_ineq(const char *a, const char *b, int n)  /* strnicmp(a, b, n) == 0 */
 {
-    char filepath[256];
-    BPTR fh;
-    char line[256];
-    BOOL found = FALSE;
+    for (; n > 0; n--, a++, b++) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+        if (!x) return 1;
+    }
+    return 1;
+}
 
-    sprintf(filepath, "%s/%s", dir, ifname);
+static char *eif_trim(char *s)                            /* TrimString */
+{
+    char *end;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return s;
+    end = s + strlen(s) - 1;
+    while (end > s && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) end--;
+    end[1] = 0;
+    return s;
+}
 
-    fh = Open(filepath, MODE_OLDFILE);
-    if (!fh) return FALSE;
+static void eif_cpy(char *d, const char *s)               /* strncpy(d, s, MAX_STR - 1) on a zeroed field */
+{
+    strncpy(d, s, EIF_STR - 1);
+    d[EIF_STR - 1] = 0;
+}
 
-    while (FGets(fh, line, sizeof(line)))
-    {
-        char *p;
+static long eif_atol(const char *s)
+{
+    return strtol(s, NULL, 10);
+}
 
-        /* Look for device= (case insensitive) */
-        if (strnicmp(line, "device=", 7) == 0)
-        {
-            p = line + 7;
+/* the next line of b (whole, bug 2) into line; 0 = none left */
+static int eif_line(const u8 *b, u32 len, u32 *pos, char *line, int size)
+{
+    int k = 0;
+    if (*pos >= len) return 0;
+    while (*pos < len && b[*pos] != '\n') {
+        if (k < size - 1) line[k++] = (char)b[*pos];
+        (*pos)++;
+    }
+    if (*pos < len) (*pos)++;
+    line[k] = 0;
+    return 1;
+}
 
-            /* Remove trailing whitespace/newline */
-            {
-                LONG len = strlen(p);
-                while (len > 0 && (p[len-1] == '\n' ||
-                       p[len-1] == '\r' || p[len-1] == ' '))
-                {
-                    p[len-1] = '\0';
-                    len--;
-                }
+static void eif_keep(char *keep, const char *line)       /* bug 1: the line kept as it was (trimmed) */
+{
+    size_t l = strlen(keep), n = strlen(line);
+    if (l + n + 2 > EIF_KEEP) return;
+    memcpy(keep + l, line, n);
+    keep[l + n] = '\n';
+    keep[l + n + 1] = 0;
+}
+
+/* ParseConfigFile's defaults */
+void eif_defaults(EifCfg *c)
+{
+    memset(c, 0, sizeof *c);
+    c->ipreq = c->wreq = 32;
+}
+
+/* ParseConfigFile: the interface file */
+void eif_parse_if(EifCfg *c, const u8 *b, u32 len)
+{
+    char line[512], *key, *value, *eq;
+    u32 pos = 0;
+    while (eif_line(b, len, &pos, line, sizeof line)) {
+        key = eif_trim(line);
+        if (!*key) continue;
+        if (*key == '#') {                                /* only #address= and #netmask= */
+            char *ck = eif_trim(key + 1), *ceq = strchr(ck, '=');
+            if (ceq) {
+                *ceq = 0;
+                ck = eif_trim(ck);
+                if (eif_ieq(ck, "address") && !c->address[0]) eif_cpy(c->address, eif_trim(ceq + 1));
+                else if (eif_ieq(ck, "netmask") && !c->netmask[0]) eif_cpy(c->netmask, eif_trim(ceq + 1));
             }
+            continue;
+        }
+        if (!(eq = strchr(key, '='))) { eif_keep(c->keep_if, key); continue; }
+        {
+            char whole[512];
+            strcpy(whole, key);
+            *eq = 0;
+            value = eif_trim(eq + 1);
+            key = eif_trim(key);
+            if (eif_ieq(key, "device")) eif_cpy(c->device, value);
+            else if (eif_ieq(key, "unit")) c->unit = eif_atol(value);
+            else if (eif_ieq(key, "address")) eif_cpy(c->address, value);
+            else if (eif_ieq(key, "netmask")) eif_cpy(c->netmask, value);
+            else if (eif_ieq(key, "configure")) {
+                if (eif_ieq(value, "dhcp")) c->configure = EIF_DHCP;
+                else if (eif_ieq(value, "auto")) c->configure = EIF_AUTO;
+                else if (eif_ieq(value, "fastauto")) c->configure = EIF_FASTAUTO;
+            } else if (eif_ieq(key, "debug")) c->debug = eif_ieq(value, "yes");
+            else if (eif_ieq(key, "iprequests")) c->ipreq = eif_atol(value);
+            else if (eif_ieq(key, "writerequests")) c->wreq = eif_atol(value);
+            else if (eif_ieq(key, "filter")) {
+                if (eif_ieq(value, "local")) c->filter = EIF_FLT_LOCAL;
+                else if (eif_ieq(value, "ipandarp")) c->filter = EIF_FLT_IPANDARP;
+                else if (eif_ieq(value, "everything")) c->filter = EIF_FLT_EVERYTHING;
+            } else if (eif_ieq(key, "requiresinitdelay")) c->initdelay = eif_ieq(value, "yes");
+            else eif_keep(c->keep_if, whole);
+        }
+    }
+}
 
-            strncpy(devname, p, maxlen - 1);
-            devname[maxlen - 1] = '\0';
-            found = TRUE;
+/* ParseRoutesFile: the first DEFAULT line */
+void eif_parse_routes(EifCfg *c, const u8 *b, u32 len)
+{
+    char line[512], *p;
+    u32 pos = 0;
+    int got = 0;
+    c->gateway[0] = 0;
+    c->keep_rt[0] = 0;
+    while (eif_line(b, len, &pos, line, sizeof line)) {
+        p = eif_trim(line);
+        if (!*p || *p == '#') continue;
+        if (!got && eif_ineq(p, "DEFAULT", 7) && (p[7] == ' ' || p[7] == '\t')) {
+            eif_cpy(c->gateway, eif_trim(p + 7));
+            got = 1;                                      /* the original stops here */
+        } else eif_keep(c->keep_rt, p);
+    }
+}
+
+/* ParseNameResFile: three nameserver lines and the domain */
+void eif_parse_nameres(EifCfg *c, const u8 *b, u32 len)
+{
+    char line[512], *p;
+    u32 pos = 0;
+    int n = 0;
+    c->dns[0][0] = c->dns[1][0] = c->dns[2][0] = c->domain[0] = 0;
+    c->keep_ns[0] = 0;
+    while (eif_line(b, len, &pos, line, sizeof line)) {
+        p = eif_trim(line);
+        if (!*p || *p == '#') continue;
+        if (eif_ineq(p, "nameserver", 10) && (p[10] == ' ' || p[10] == '\t') && n < 3)
+            eif_cpy(c->dns[n++], eif_trim(p + 10));
+        else if (eif_ineq(p, "domain", 6) && (p[6] == ' ' || p[6] == '\t'))
+            eif_cpy(c->domain, eif_trim(p + 6));
+        else eif_keep(c->keep_ns, p);
+    }
+}
+
+typedef struct { char *b; u32 len, max; } EifOut;
+
+static void eo_put(EifOut *o, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    if (!o->b) return;
+    va_start(ap, fmt);
+    n = vsnprintf(o->b + o->len, o->max - o->len, fmt, ap);
+    va_end(ap);
+    if (n < 0 || o->len + (u32)n >= o->max) { free(o->b); o->b = NULL; return; }
+    o->len += (u32)n;
+}
+
+static u8 *eo_done(EifOut *o, u32 *len)
+{
+    *len = o->b ? o->len : 0;
+    return (u8 *)o->b;
+}
+
+static void eo_kept(EifOut *o, const char *keep)
+{
+    if (keep[0]) eo_put(o, "\n# Other settings\n%s", keep);
+}
+
+/* WriteConfigFile; NULL = out of memory */
+u8 *eif_build_if(const EifCfg *c, const char *ifname, u32 *len)
+{
+    EifOut o;
+    o.max = 4096 + EIF_KEEP;
+    o.len = 0;
+    o.b = malloc(o.max);
+    eo_put(&o, "# Configuration for interface: %s\n# Edited by " EIF_VER "\n\n", ifname);
+    eo_put(&o, "# The device name is mandatory\ndevice=%s\n\n", c->device);
+    if (c->unit != 0) eo_put(&o, "unit=%ld\n", c->unit);
+    else eo_put(&o, "#unit=0\n");
+    eo_put(&o, "\n# IP address configuration\n");
+    if (c->address[0]) eo_put(&o, "%saddress=%s\n", c->configure == EIF_DHCP ? "#" : "", c->address);
+    else eo_put(&o, "#address=\n");
+    if (c->netmask[0]) eo_put(&o, "%snetmask=%s\n", c->configure == EIF_DHCP ? "#" : "", c->netmask);
+    else eo_put(&o, "#netmask=\n");
+    eo_put(&o, "\n");
+    eo_put(&o, "%s\n\n", c->configure == EIF_DHCP ? "configure=dhcp" : c->configure == EIF_AUTO ? "configure=auto"
+                         : c->configure == EIF_FASTAUTO ? "configure=fastauto" : "#configure=dhcp");
+    eo_put(&o, "%s\n\n", c->debug ? "debug=yes" : "#debug=yes");
+    eo_put(&o, "# Network buffer configuration\n");
+    if (c->ipreq != 32) eo_put(&o, "iprequests=%ld\n", c->ipreq);
+    else eo_put(&o, "#iprequests=32\n");
+    if (c->wreq != 32) eo_put(&o, "writerequests=%ld\n", c->wreq);
+    else eo_put(&o, "#writerequests=32\n");
+    eo_put(&o, "\n# Traffic capture filter\n%s\n\n", c->filter == EIF_FLT_LOCAL ? "filter=local"
+                         : c->filter == EIF_FLT_IPANDARP ? "filter=ipandarp"
+                         : c->filter == EIF_FLT_EVERYTHING ? "filter=everything" : "#filter=local");
+    eo_put(&o, "requiresinitdelay=%s\n", c->initdelay ? "yes" : "no");
+    eo_kept(&o, c->keep_if);
+    return eo_done(&o, len);
+}
+
+/* WriteRoutesFile */
+u8 *eif_build_routes(const EifCfg *c, u32 *len)
+{
+    EifOut o;
+    o.max = 1024 + EIF_KEEP;
+    o.len = 0;
+    o.b = malloc(o.max);
+    eo_put(&o, "# Routes configuration\n# Edited by " EIF_VER "\n\n");
+    if (c->gateway[0]) eo_put(&o, "DEFAULT %s\n", c->gateway);
+    else eo_put(&o, "#DEFAULT localhost\n");
+    eo_kept(&o, c->keep_rt);
+    return eo_done(&o, len);
+}
+
+/* WriteNameResFile */
+u8 *eif_build_nameres(const EifCfg *c, u32 *len)
+{
+    EifOut o;
+    int i;
+    o.max = 2048 + EIF_KEEP;
+    o.len = 0;
+    o.b = malloc(o.max);
+    eo_put(&o, "# Name resolution configuration\n# Edited by " EIF_VER "\n\n");
+    for (i = 0; i < 3; i++)
+        if (c->dns[i][0]) eo_put(&o, "nameserver %s\n", c->dns[i]);
+        else eo_put(&o, "#nameserver\n");
+    eo_put(&o, "\n");
+    if (c->domain[0]) eo_put(&o, "domain %s\n", c->domain);
+    else eo_put(&o, "#domain\n");
+    eo_kept(&o, c->keep_ns);
+    return eo_done(&o, len);
+}
+
+static int eif_ipv4(const char *s)                        /* IsIPv4Address: digits and three dots */
+{
+    int dots = 0;
+    if (!s || !*s) return 0;
+    for (; *s; s++) {
+        if (*s == '.') dots++;
+        else if (*s < '0' || *s > '9') return 0;
+    }
+    return dots == 3;
+}
+
+/* QueryLiveInterface, phase 1: "ShowNetStatus <ifname>": the first bare address of a "label = value" line, the
+ * next one the netmask; 1 = an address found (the interface is up) */
+int eif_live_if(EifCfg *c, const u8 *b, u32 len)
+{
+    char line[512], *eq, *val;
+    u32 pos = 0;
+    int got = 0;
+    while (eif_line(b, len, &pos, line, sizeof line)) {
+        if (!(eq = strchr(line, '='))) continue;
+        val = eif_trim(eq + 1);
+        if (!eif_ipv4(val)) continue;
+        if (!got) {
+            eif_cpy(c->address, val);
+            c->live = got = 1;
+        } else {
+            eif_cpy(c->netmask, val);
             break;
         }
     }
+    return got;
+}
 
+/* QueryLiveInterface, phase 2: "ShowNetStatus": after the line that names 'ifname', the first "=" line the gateway,
+ * the second the DNS servers, separated by commas */
+void eif_live_summary(EifCfg *c, const char *ifname, const u8 *b, u32 len)
+{
+    char line[512], q[140], *p, *eq;
+    u32 pos = 0;
+    int after = 0;
+    snprintf(q, sizeof q, "'%s'", ifname);
+    while (eif_line(b, len, &pos, line, sizeof line)) {
+        p = eif_trim(line);
+        if (!(eq = strchr(p, '='))) continue;
+        if (after == 0) {
+            if (strstr(p, q)) after = 1;
+        } else if (after == 1) {
+            eif_cpy(c->gateway, eif_trim(eq + 1));
+            after = 2;
+        } else {
+            char *dns = eif_trim(eq + 1), *comma;
+            int n = 0;
+            while (*dns && n < 3) {
+                if ((comma = strchr(dns, ',')) != NULL) *comma = 0;
+                eif_cpy(c->dns[n++], eif_trim(dns));
+                if (!comma) break;
+                dns = comma + 1;
+            }
+            break;
+        }
+    }
+}
+
+static Object *lst_storage, *lst_devs, *txt_storage, *txt_devs, *btn_delete, *btn_edit;
+static char sel_txt[2][300];
+
+/* the device= line of an interface file */
+static int device_name(const char *ifname, const char *dir, char *dev, int len)
+{
+    char path[256], line[256];
+    BPTR fh;
+    int found = 0;
+    snprintf(path, sizeof(path), "%s/%s", dir, ifname);
+    if (!(fh = Open((STRPTR)path, MODE_OLDFILE))) return 0;
+    while (FGets(fh, (STRPTR)line, sizeof(line))) {
+        if (!Strnicmp((STRPTR)line, (STRPTR)"device=", 7)) {
+            char *p = line + 7;
+            int l = strlen(p);
+            while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r' || p[l - 1] == ' ')) p[--l] = 0;
+            snprintf(dev, len, "%s", p);
+            found = 1;
+            break;
+        }
+    }
     Close(fh);
     return found;
 }
 
-/*---------------------------------------------------------------*/
-/* GetDeviceVersion - get version string via Version command      */
-/*---------------------------------------------------------------*/
-
-BOOL GetDeviceVersion(const char *devname, char *verstr, LONG maxlen)
+/* "ethernet.device 4.372": what Version says of DEVS:Networks/<device> */
+static int device_version(const char *dev, char *ver, int len)
 {
-    char cmd[256];
-    char tmpfile[] = "T:netifmgr_ver.tmp";
+    static const char tmp[] = "T:netifmgr_ver.tmp";
+    char cmd[256], line[256];
     BPTR fh;
-    BOOL found = FALSE;
-
-    sprintf(cmd, "Version DEVS:Networks/%s >%s", devname, tmpfile);
-    SystemTags(cmd, TAG_DONE);
-
-    fh = Open(tmpfile, MODE_OLDFILE);
-    if (fh)
-    {
-        char line[256];
-        if (FGets(fh, line, sizeof(line)))
-        {
-            /* Remove trailing whitespace/newline */
-            LONG len = strlen(line);
-            while (len > 0 && (line[len-1] == '\n' ||
-                   line[len-1] == '\r' || line[len-1] == ' '))
-            {
-                line[len-1] = '\0';
-                len--;
-            }
-
-            strncpy(verstr, line, maxlen - 1);
-            verstr[maxlen - 1] = '\0';
-            found = TRUE;
+    int found = 0;
+    snprintf(cmd, sizeof(cmd), "Version DEVS:Networks/%s >%s", dev, tmp);
+    SystemTags((STRPTR)cmd, TAG_DONE);
+    if ((fh = Open((STRPTR)tmp, MODE_OLDFILE)) != 0) {
+        if (FGets(fh, (STRPTR)line, sizeof(line))) {
+            int l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = 0;
+            snprintf(ver, len, "%s", line);
+            found = 1;
         }
         Close(fh);
     }
-
-    DeleteFile(tmpfile);
+    DeleteFile((STRPTR)tmp);
     return found;
 }
 
-/*---------------------------------------------------------------*/
-/* UpdateDevsButtons - enable/disable based on devs list content */
-/*---------------------------------------------------------------*/
-
-void UpdateDevsButtons(void)
+static int real_entry(const char *e)
 {
-    LONG entries = 0;
-    BOOL has_interfaces = FALSE;
-
-    get(lst_devs, MUIA_List_Entries, &entries);
-    if (entries > 0)
-    {
-        STRPTR entry = NULL;
-        DoMethod(lst_devs, MUIM_List_GetEntry, 0, &entry);
-        if (entry && strcmp(entry, "(empty)") != 0 &&
-                     strcmp(entry, "(directory not found)") != 0)
-            has_interfaces = TRUE;
-    }
-
-    set(btn_delete, MUIA_Disabled, !has_interfaces);
-
-    if (!editif_exists)
-        set(btn_edit, MUIA_Disabled, TRUE);
-    else
-        set(btn_edit, MUIA_Disabled, !has_interfaces);
+    return e && strcmp(e, "(empty)") && strcmp(e, "(directory not found)");
 }
 
-/*---------------------------------------------------------------*/
-/* ScanDirectory                                                  */
-/*---------------------------------------------------------------*/
+static void devs_buttons(void)
+{
+    char *e = NULL;
+    LONG n = 0;
+    int has = 0;
+    get(lst_devs, MUIA_List_Entries, &n);
+    if (n > 0) {
+        DoMethod(lst_devs, MUIM_List_GetEntry, 0, (ULONG)&e);
+        has = real_entry(e);
+    }
+    set(btn_delete, MUIA_Disabled, !has);
+    set(btn_edit, MUIA_Disabled, !has);
+}
 
-BOOL ScanDirectory(Object *list, const char *path)
+static void scan(Object *list, const char *path)
 {
     struct FileInfoBlock *fib;
     BPTR lock;
-    LONG count = 0;
-
+    int count = 0;
     DoMethod(list, MUIM_List_Clear);
-
-    lock = Lock((STRPTR)path, ACCESS_READ);
-    if (!lock)
-    {
-        DoMethod(list, MUIM_List_InsertSingle,
-            (APTR)"(directory not found)",
-            MUIV_List_Insert_Bottom);
-        return FALSE;
+    if (!(lock = Lock((STRPTR)path, ACCESS_READ))) {
+        DoMethod(list, MUIM_List_InsertSingle, (ULONG)"(directory not found)", MUIV_List_Insert_Bottom);
+        return;
     }
-
-    fib = AllocDosObject(DOS_FIB, NULL);
-    if (!fib)
-    {
-        UnLock(lock);
-        return FALSE;
-    }
-
-    if (Examine(lock, fib))
-    {
-        while (ExNext(lock, fib))
-        {
-            if (fib->fib_DirEntryType < 0)
-            {
-                LONG len = strlen(fib->fib_FileName);
-                if (len > 5 &&
-                    stricmp(fib->fib_FileName + len - 5, ".info") == 0)
-                    continue;
-
-                DoMethod(list, MUIM_List_InsertSingle,
-                    (APTR)fib->fib_FileName,
-                    MUIV_List_Insert_Sorted);
+    if ((fib = AllocDosObject(DOS_FIB, NULL)) != NULL) {
+        if (Examine(lock, fib))
+            while (ExNext(lock, fib)) {
+                int l = strlen((char *)fib->fib_FileName);
+                if (fib->fib_DirEntryType >= 0) continue;
+                if (l > 5 && !Stricmp((STRPTR)fib->fib_FileName + l - 5, (STRPTR)".info")) continue;
+                DoMethod(list, MUIM_List_InsertSingle, (ULONG)fib->fib_FileName, MUIV_List_Insert_Sorted);
                 count++;
             }
-        }
+        FreeDosObject(DOS_FIB, fib);
     }
-
-    FreeDosObject(DOS_FIB, fib);
     UnLock(lock);
+    if (!count) DoMethod(list, MUIM_List_InsertSingle, (ULONG)"(empty)", MUIV_List_Insert_Bottom);
+}
 
-    if (count == 0)
-    {
-        DoMethod(list, MUIM_List_InsertSingle,
-            (APTR)"(empty)",
-            MUIV_List_Insert_Bottom);
+static void sel_clear(Object *t)
+{
+    set(t, MUIA_Text_Contents, (ULONG)"\33c(no selection)");
+}
+
+HOOK(refresh_func)
+{
+    (void)h; (void)o; (void)args;
+    scan(lst_storage, PATH_STORAGE);
+    scan(lst_devs, PATH_DEVS);
+    devs_buttons();
+    sel_clear(txt_storage);
+    sel_clear(txt_devs);
+    return 0;
+}
+HOOKDEF(refresh_hook, refresh_func);
+
+HOOK(sel_func)                           /* 0: the storage list, 1: DEVS: */
+{
+    int i = (int)args[0];
+    Object *l = i ? lst_devs : lst_storage;
+    char *e = NULL, dev[128], ver[256];
+    (void)h; (void)o;
+    DoMethod(l, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
+    if (!e) return 0;
+    if (device_name(e, i ? PATH_DEVS : PATH_STORAGE, dev, sizeof(dev)))
+        snprintf(sel_txt[i], sizeof(sel_txt[i]), "\33c\33b%s", device_version(dev, ver, sizeof(ver)) ? ver : dev);
+    else
+        snprintf(sel_txt[i], sizeof(sel_txt[i]), "\33c\33b%s", e);
+    set(i ? txt_devs : txt_storage, MUIA_Text_Contents, (ULONG)sel_txt[i]);
+    return 0;
+}
+HOOKDEF(sel_hook, sel_func);
+
+HOOK(add_func)                           /* the file and its icon into DEVS:NetInterfaces */
+{
+    char *e = NULL, cmd[600];
+    (void)h; (void)o; (void)args;
+    DoMethod(lst_storage, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
+    if (!real_entry(e)) return 0;
+    snprintf(cmd, sizeof(cmd), "Copy \"%s/%s\" \"%s/%s\" QUIET", PATH_STORAGE, e, PATH_DEVS, e);
+    if (SystemTags((STRPTR)cmd, TAG_DONE) == 0) {
+        snprintf(cmd, sizeof(cmd), "Copy \"%s/%s.info\" \"%s/%s.info\" QUIET", PATH_STORAGE, e, PATH_DEVS, e);
+        SystemTags((STRPTR)cmd, TAG_DONE);
     }
+    scan(lst_devs, PATH_DEVS);
+    devs_buttons();
+    sel_clear(txt_devs);
+    return 0;
+}
+HOOKDEF(add_hook, add_func);
 
-    return TRUE;
+HOOK(delete_func)                        /* the file and its icon out of DEVS:NetInterfaces */
+{
+    char *e = NULL, path[300];
+    (void)h; (void)o; (void)args;
+    DoMethod(lst_devs, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
+    if (!real_entry(e)) return 0;
+    snprintf(path, sizeof(path), "%s/%s", PATH_DEVS, e);
+    DeleteFile((STRPTR)path);
+    snprintf(path, sizeof(path), "%s/%s.info", PATH_DEVS, e);
+    DeleteFile((STRPTR)path);
+    scan(lst_devs, PATH_DEVS);
+    devs_buttons();
+    sel_clear(txt_devs);
+    return 0;
+}
+HOOKDEF(delete_hook, delete_func);
+
+/* ---- EditInterface's window ------------------------------------------------------------------------------- */
+
+#define EIF_ROUTES  "DEVS:Internet/routes"
+#define EIF_NAMERES "DEVS:Internet/name_resolution"
+#define EIF_TMP     "T:EditInterface_sns.tmp"
+
+static const char *eif_cfg_labels[] = { "Static IP", "DHCP", "Auto (ZeroConf)", "Fast Auto (Wireless)", NULL };
+static const char *eif_flt_labels[] = { "Disabled", "Local", "IP and ARP", "Everything", NULL };
+static const char *eif_tabs[] = { "General", "Advanced", NULL };
+
+static EifCfg ecfg;
+static char e_path[300], e_name[128], e_title[160];
+static Object *ew, *e_dev, *e_unit, *e_addr, *e_mask, *e_cfg, *e_gw, *e_dns[3], *e_dom, *e_dbg, *e_ipr, *e_wr,
+    *e_flt, *e_init;
+
+/* a file into a config part; 0 = not read */
+static int eif_load(const char *path, void (*parse)(EifCfg *, const u8 *, u32))
+{
+    u8 *b = NULL;
+    u32 l = 0;
+    if (!io_load(path, &b, &l)) return 0;
+    parse(&ecfg, b, l);
+    free(b);
+    return 1;
 }
 
-/*---------------------------------------------------------------*/
-/* CopyInterface - copy file + .info from DH0:Storage to DEVS   */
-/*---------------------------------------------------------------*/
-
-void CopyInterface(const char *name)
+/* "ShowNetStatus [ifname]" into T: and read back; NULL = it failed */
+static u8 *eif_sns(const char *ifname, u32 *len)
 {
-    char src[256];
-    char dst[256];
-    char src_info[256];
-    char dst_info[256];
-    char cmd[512];
-    LONG rc;
+    char cmd[200];
+    u8 *b = NULL;
+    snprintf(cmd, sizeof cmd, ifname ? "ShowNetStatus %s >" EIF_TMP : "ShowNetStatus >" EIF_TMP, ifname);
+    *len = 0;
+    if (SystemTags((STRPTR)cmd, TAG_DONE) != 0 || !io_load(EIF_TMP, &b, len)) b = NULL;
+    DeleteFile((STRPTR)EIF_TMP);
+    return b;
+}
 
-    sprintf(src, "%s/%s", PATH_COPY_SRC, name);
-    sprintf(dst, "%s/%s", PATH_DEVS, name);
-    sprintf(src_info, "%s/%s.info", PATH_COPY_SRC, name);
-    sprintf(dst_info, "%s/%s.info", PATH_DEVS, name);
-
-    /* Copy the interface file */
-    sprintf(cmd, "Copy \"%s\" \"%s\" QUIET", src, dst);
-    rc = SystemTags(cmd, TAG_DONE);
-
-    if (rc == 0)
-    {
-        /* Try to copy the icon too, ignore if missing */
-        sprintf(cmd, "Copy \"%s\" \"%s\" QUIET", src_info, dst_info);
-        SystemTags(cmd, TAG_DONE);
+/* QueryLiveInterface: only with DHCP */
+static void eif_live(void)
+{
+    u8 *b;
+    u32 l;
+    int up;
+    if (ecfg.configure != EIF_DHCP || !(b = eif_sns(e_name, &l))) return;
+    up = eif_live_if(&ecfg, b, l);
+    free(b);
+    if (up && (b = eif_sns(NULL, &l)) != NULL) {
+        eif_live_summary(&ecfg, e_name, b, l);
+        free(b);
     }
 }
 
-/*---------------------------------------------------------------*/
-/* DeleteInterface - delete file + .info from DEVS               */
-/*---------------------------------------------------------------*/
-
-void DeleteInterface(const char *name)
+/* UpdateNetFieldsState: with DHCP the stack sets them */
+static void eif_fields(LONG mode)
 {
-    char path[256];
-    char path_info[256];
-
-    sprintf(path, "%s/%s", PATH_DEVS, name);
-    sprintf(path_info, "%s/%s.info", PATH_DEVS, name);
-
-    DeleteFile(path);
-    DeleteFile(path_info);
+    int i;
+    set(e_addr, MUIA_Disabled, mode == EIF_DHCP);
+    set(e_mask, MUIA_Disabled, mode == EIF_DHCP);
+    set(e_gw, MUIA_Disabled, mode == EIF_DHCP);
+    for (i = 0; i < 3; i++) set(e_dns[i], MUIA_Disabled, mode == EIF_DHCP);
+    set(e_dom, MUIA_Disabled, mode == EIF_DHCP);
 }
 
-/*---------------------------------------------------------------*/
-/* BuildApp - create MUI objects flat then assemble               */
-/*---------------------------------------------------------------*/
+static void sets(Object *o, const char *v) { set(o, MUIA_String_Contents, (ULONG)v); }
+static const char *gets_(Object *o) { char *v = NULL; get(o, MUIA_String_Contents, &v); return v ? v : ""; }
+static LONG getv(Object *o, ULONG attr) { LONG v = 0; get(o, attr, &v); return v; }
 
-BOOL BuildApp(void)
+static void eif_to_gui(void)                              /* ConfigToGUI */
 {
-    Object *list_obj_s;
-    Object *list_obj_d;
-    Object *lbl_sel_s;
-    Object *lbl_sel_d;
-    Object *sel_grp_s;
-    Object *sel_grp_d;
-    Object *grp_storage;
-    Object *grp_devs;
-    Object *vbar;
-    Object *hgrp_lists;
-    Object *title_text;
-    Object *hbar1;
-    Object *hbar2;
-    Object *hgrp_buttons;
-    Object *vgrp_main;
+    char b[32];
+    int i;
+    sets(e_dev, ecfg.device);
+    snprintf(b, sizeof b, "%ld", ecfg.unit); sets(e_unit, b);
+    sets(e_addr, ecfg.address);
+    sets(e_mask, ecfg.netmask);
+    set(e_cfg, MUIA_Cycle_Active, ecfg.configure);
+    set(e_dbg, MUIA_Selected, ecfg.debug);
+    snprintf(b, sizeof b, "%ld", ecfg.ipreq); sets(e_ipr, b);
+    snprintf(b, sizeof b, "%ld", ecfg.wreq); sets(e_wr, b);
+    set(e_flt, MUIA_Cycle_Active, ecfg.filter);
+    set(e_init, MUIA_Selected, ecfg.initdelay);
+    sets(e_gw, ecfg.gateway);
+    for (i = 0; i < 3; i++) sets(e_dns[i], ecfg.dns[i]);
+    sets(e_dom, ecfg.domain);
+    eif_fields(ecfg.configure);
+}
 
-    /* List internal objects */
-    list_obj_s = ListObject,
-        InputListFrame,
+static void eif_from_gui(void)                            /* GUIToConfig */
+{
+    int i;
+    eif_cpy(ecfg.device, gets_(e_dev));
+    ecfg.unit = eif_atol(gets_(e_unit));
+    eif_cpy(ecfg.address, gets_(e_addr));
+    eif_cpy(ecfg.netmask, gets_(e_mask));
+    ecfg.configure = (int)getv(e_cfg, MUIA_Cycle_Active);
+    ecfg.debug = getv(e_dbg, MUIA_Selected) != 0;
+    ecfg.ipreq = eif_atol(gets_(e_ipr));
+    ecfg.wreq = eif_atol(gets_(e_wr));
+    ecfg.filter = (int)getv(e_flt, MUIA_Cycle_Active);
+    ecfg.initdelay = getv(e_init, MUIA_Selected) != 0;
+    eif_cpy(ecfg.gateway, gets_(e_gw));
+    for (i = 0; i < 3; i++) eif_cpy(ecfg.dns[i], gets_(e_dns[i]));
+    eif_cpy(ecfg.domain, gets_(e_dom));
+}
+
+/* one file written; 1 = done (bug 3: a failed write is seen) */
+static int eif_write(const char *path, u8 *b, u32 l)
+{
+    BPTR f;
+    LONG w = -1;
+    if (!b) return 0;
+    if ((f = Open((STRPTR)path, MODE_NEWFILE)) != 0) {
+        w = Write(f, b, (LONG)l);
+        if (!Close(f)) w = -1;
+    }
+    free(b);
+    return w == (LONG)l;
+}
+
+HOOK(eif_close_func)
+{
+    (void)h; (void)o; (void)args;
+    if (!ew) return 0;
+    set(ew, MUIA_Window_Open, FALSE);
+    DoMethod(app, OM_REMMEMBER, (ULONG)ew);
+    MUI_DisposeObject(ew);
+    ew = NULL;
+    return 0;
+}
+HOOKDEF(eif_close_hook, eif_close_func);
+
+HOOK(eif_cancel_func)                    /* Cancel, the close gadget: after the notification, not inside it */
+{
+    (void)h; (void)o; (void)args;
+    DoMethod(app, MUIM_Application_PushMethod, (ULONG)app, 2, MUIM_CallHook, (ULONG)&eif_close_hook);
+    return 0;
+}
+HOOKDEF(eif_cancel_hook, eif_cancel_func);
+
+HOOK(eif_mode_func)
+{
+    (void)h; (void)o;
+    eif_fields((LONG)args[0]);
+    return 0;
+}
+HOOKDEF(eif_mode_hook, eif_mode_func);
+
+HOOK(eif_save_func)                      /* the SAVE return id of EditInterface's loop */
+{
+    u32 l;
+    int ok;
+    (void)h; (void)o; (void)args;
+    eif_from_gui();
+    if (!ecfg.device[0]) {
+        MUI_Request(app, ew, 0, (STRPTR)"Error", (STRPTR)"*_OK", (STRPTR)"Device name is mandatory!");
+        return 0;
+    }
+    if (ecfg.live && !MUI_Request(app, ew, 0, (STRPTR)"Warning", (STRPTR)"*_Save|_Cancel",
+                                  (STRPTR)"The interface is currently active.\nChanges will only take effect after\n"
+                                          "restarting the network stack."))
+        return 0;
+    ok = eif_write(e_path, eif_build_if(&ecfg, e_name, &l), l);
+    if (ok && ecfg.configure != EIF_DHCP)                 /* with DHCP the network-wide files stay */
+        ok = eif_write(EIF_ROUTES, eif_build_routes(&ecfg, &l), l)
+          && eif_write(EIF_NAMERES, eif_build_nameres(&ecfg, &l), l);
+    if (ok) MUI_Request(app, ew, 0, (STRPTR)"EditInterface", (STRPTR)"*_OK", (STRPTR)"Configuration saved successfully.");
+    else MUI_Request(app, ew, 0, (STRPTR)"Error", (STRPTR)"*_OK", (STRPTR)"Failed to write configuration file!");
+    return 0;
+}
+HOOKDEF(eif_save_hook, eif_save_func);
+
+static Object *eif_str(Object **o, const char *accept, int max, const char *help)
+{
+    return *o = StringObject, StringFrame, MUIA_String_MaxLen, max, MUIA_CycleChain, 1,
+        accept ? MUIA_String_Accept : TAG_IGNORE, (ULONG)accept, MUIA_ShortHelp, (ULONG)help, End;
+}
+
+static Object *eif_row(const char *label, Object *o)
+{
+    return HGroup, Child, Label2(label), Child, o, End;
+}
+
+static Object *eif_check(Object **o)
+{
+    *o = MUI_MakeObject(MUIO_Checkmark, NULL);
+    if (*o) set(*o, MUIA_CycleChain, 1);
+    return HGroup, Child, *o, Child, HSpace(0), End;
+}
+
+#define EIF_IP "0123456789."
+#define EIF_NUM "0123456789"
+
+/* EditInterface <name>: its window on the file DEVS:NetInterfaces/<name> */
+static void eif_open(const char *name)
+{
+    Object *save, *cancel;
+    if (ew) eif_close_func(&eif_close_hook, NULL, NULL);  /* one at a time: the other one, unsaved, goes */
+    snprintf(e_name, sizeof e_name, "%s", name);
+    snprintf(e_path, sizeof e_path, "%s/%s", PATH_DEVS, name);
+    eif_defaults(&ecfg);
+    if (!eif_load(e_path, eif_parse_if)) {
+        MUI_Request(app, win, 0, (STRPTR)"EditInterface", (STRPTR)"*_OK", (STRPTR)"Cannot read %s", (ULONG)e_path);
+        return;
+    }
+    eif_load(EIF_ROUTES, eif_parse_routes);
+    eif_load(EIF_NAMERES, eif_parse_nameres);
+    eif_live();
+    snprintf(e_title, sizeof e_title, "EditInterface: %s", e_name);
+    ew = WindowObject, MUIA_Window_Title, (ULONG)e_title, MUIA_Window_ID, MAKE_ID('E','D','I','F'),
+        MUIA_Window_RefWindow, win,
+        WindowContents, VGroup,
+            Child, RegisterGroup(eif_tabs), MUIA_CycleChain, 1,
+                Child, VGroup,
+                    Child, VGroup, GroupFrameT("Device"),
+                        Child, eif_row("Device:", eif_str(&e_dev, NULL, EIF_STR, "SANA-II device driver name (e.g. v4net.device)")),
+                        Child, eif_row("Unit:", eif_str(&e_unit, EIF_NUM, 8, "Device unit number (default: 0)")),
+                        End,
+                    Child, VGroup, GroupFrameT("IP Configuration"),
+                        Child, eif_row("Configure:", e_cfg = CycleObject, MUIA_Cycle_Entries, (ULONG)eif_cfg_labels,
+                            MUIA_CycleChain, 1, MUIA_ShortHelp, (ULONG)"IP address assignment method", End),
+                        Child, eif_row("Address:", eif_str(&e_addr, EIF_IP, 16, "Static IPv4 address (e.g. 192.168.10.10)")),
+                        Child, eif_row("Netmask:", eif_str(&e_mask, EIF_IP, 16, "Subnet mask (e.g. 255.255.255.0)")),
+                        End,
+                    Child, VGroup, GroupFrameT("Network"),
+                        Child, eif_row("Gateway:", eif_str(&e_gw, EIF_IP, 16, "Default gateway IP address")),
+                        Child, eif_row("DNS 1:", eif_str(&e_dns[0], EIF_IP, 16, "Primary DNS server")),
+                        Child, eif_row("DNS 2:", eif_str(&e_dns[1], EIF_IP, 16, "Secondary DNS server")),
+                        Child, eif_row("DNS 3:", eif_str(&e_dns[2], EIF_IP, 16, "Tertiary DNS server")),
+                        Child, eif_row("Domain:", eif_str(&e_dom, NULL, EIF_STR, "Default domain name for lookups")),
+                        End,
+                    End,
+                Child, VGroup,
+                    Child, VGroup, GroupFrameT("Performance"),
+                        Child, eif_row("IP Requests:", eif_str(&e_ipr, EIF_NUM, 8, "Number of inbound buffers (default: 32)")),
+                        Child, eif_row("Write Requests:", eif_str(&e_wr, EIF_NUM, 8, "Number of outbound buffers (default: 32)")),
+                        End,
+                    Child, VGroup, GroupFrameT("Diagnostics"),
+                        Child, eif_row("Debug:", eif_check(&e_dbg)),
+                        Child, eif_row("Filter:", e_flt = CycleObject, MUIA_Cycle_Entries, (ULONG)eif_flt_labels,
+                            MUIA_CycleChain, 1, MUIA_ShortHelp, (ULONG)"Traffic capture filter for monitoring", End),
+                        End,
+                    Child, VGroup, GroupFrameT("Compatibility"),
+                        Child, eif_row("Init Delay:", eif_check(&e_init)),
+                        End,
+                    Child, VSpace(0),
+                    End,
+                End,
+            Child, HGroup, MUIA_Group_SameSize, TRUE,
+                Child, save = SimpleButton("_Save"),
+                Child, HSpace(0),
+                Child, cancel = SimpleButton("_Cancel"),
+                End,
+            End,
+        End;
+    if (!ew) return;
+    DoMethod(app, OM_ADDMEMBER, (ULONG)ew);
+    eif_to_gui();
+    DoMethod(ew, MUIM_Notify, MUIA_Window_CloseRequest, TRUE, (ULONG)app, 2, MUIM_CallHook, (ULONG)&eif_cancel_hook);
+    DoMethod(cancel, MUIM_Notify, MUIA_Pressed, FALSE, (ULONG)app, 2, MUIM_CallHook, (ULONG)&eif_cancel_hook);
+    DoMethod(save, MUIM_Notify, MUIA_Pressed, FALSE, (ULONG)app, 2, MUIM_CallHook, (ULONG)&eif_save_hook);
+    DoMethod(e_cfg, MUIM_Notify, MUIA_Cycle_Active, MUIV_EveryTime, (ULONG)app, 3, MUIM_CallHook, (ULONG)&eif_mode_hook,
+             MUIV_TriggerValue);
+    set(save, MUIA_CycleChain, 1);
+    set(cancel, MUIA_CycleChain, 1);
+    set(ew, MUIA_Window_Open, TRUE);
+}
+
+HOOK(edit_func)                          /* Edit, a double-click on the right list: EditInterface on that file */
+{
+    char *e = NULL;
+    (void)h; (void)o; (void)args;
+    DoMethod(lst_devs, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
+    if (!real_entry(e)) return 0;
+    eif_open(e);
+    return 0;
+}
+HOOKDEF(edit_hook, edit_func);
+
+/* About EditInterface... (its About requester) */
+HOOK(eif_about_func)
+{
+    (void)h; (void)o; (void)args;
+    if (!MUI_Request(app, win, 0, (STRPTR)"About EditInterface", (STRPTR)"*_OK|_GitHub",
+                     (STRPTR)"EditInterface 1.2\n\nRoadshow network interface editor\n\nAuthor: Renaud Schweingruber\n"
+                             "Email: renaud.schweingruber@protonmail.com\nGitHub: https://github.com/TuKo1982/EditInterface"))
+        SystemTags((STRPTR)"OpenURL https://github.com/TuKo1982/EditInterface", TAG_DONE);
+    return 0;
+}
+HOOKDEF(eif_about_hook, eif_about_func);
+
+static Object *string_list(void)
+{
+    return ListviewObject, MUIA_Listview_List, ListObject, InputListFrame,
         MUIA_List_ConstructHook, MUIV_List_ConstructHook_String,
-        MUIA_List_DestructHook, MUIV_List_DestructHook_String,
-    End;
-    if (!list_obj_s) return FALSE;
+        MUIA_List_DestructHook, MUIV_List_DestructHook_String, End, End;
+}
 
-    list_obj_d = ListObject,
-        InputListFrame,
-        MUIA_List_ConstructHook, MUIV_List_ConstructHook_String,
-        MUIA_List_DestructHook, MUIV_List_DestructHook_String,
-    End;
-    if (!list_obj_d) return FALSE;
+static Object *sel_label(void)
+{
+    return TextObject, MUIA_Text_Contents, "\33bSelected:", MUIA_Text_SetMin, FALSE, End;
+}
 
-    /* Listviews */
-    lst_storage = ListviewObject,
-        MUIA_Listview_List, list_obj_s,
-    End;
-    if (!lst_storage) return FALSE;
+/* About... (NetIfManager 1.2's own window) */
+static Object *about_w;
+HOOK(about_close_func)
+{
+    (void)h; (void)o; (void)args;
+    if (!about_w) return 0;
+    set(about_w, MUIA_Window_Open, FALSE);
+    DoMethod(app, OM_REMMEMBER, (ULONG)about_w);
+    MUI_DisposeObject(about_w);
+    about_w = NULL;
+    return 0;
+}
+HOOKDEF(about_close_hook, about_close_func);
 
-    lst_devs = ListviewObject,
-        MUIA_Listview_List, list_obj_d,
-    End;
-    if (!lst_devs) return FALSE;
+HOOK(about_btn_func)                     /* 0: OK, 1: Visit GitHub */
+{
+    (void)h; (void)o;
+    if (args[0]) Execute((STRPTR)"C:OpenURL https://github.com/TuKo1982/NetIfManager", 0, 0);
+    DoMethod(app, MUIM_Application_PushMethod, (ULONG)app, 2, MUIM_CallHook, (ULONG)&about_close_hook);
+    return 0;
+}
+HOOKDEF(about_btn_hook, about_btn_func);
 
-    /* Selection labels */
-    lbl_sel_s = TextObject,
-        MUIA_Text_Contents, "\33bSelected:",
-        MUIA_Text_SetMin, FALSE,
-    End;
-    if (!lbl_sel_s) return FALSE;
+HOOK(about_func)
+{
+    Object *ok, *gh;
+    (void)h; (void)o; (void)args;
+    if (about_w) return 0;
+    about_w = WindowObject, MUIA_Window_Title, "About NetIfManager", MUIA_Window_ID, MAKE_ID('A','B','O','T'),
+        MUIA_Window_RefWindow, win,
+        WindowContents, VGroup,
+            Child, TextObject, MUIA_Text_Contents,
+                "\33c\33bNetIfManager 1.2\33n\nNetwork Interface Manager\n\nRenaud Schweingruber\n"
+                "renaud.schweingruber@protonmail.com\n\nhttps://github.com/TuKo1982/NetIfManager",
+                MUIA_Text_SetMin, TRUE, End,
+            Child, HGroup, MUIA_Group_SameSize, TRUE,
+                Child, gh = SimpleButton("_Visit GitHub"),
+                Child, ok = SimpleButton("_OK"),
+                End,
+            End,
+        End;
+    if (!about_w) return 0;
+    DoMethod(app, OM_ADDMEMBER, (ULONG)about_w);
+    DoMethod(about_w, MUIM_Notify, MUIA_Window_CloseRequest, TRUE, (ULONG)app, 3, MUIM_CallHook, (ULONG)&about_btn_hook, 0);
+    DoMethod(ok, MUIM_Notify, MUIA_Pressed, FALSE, (ULONG)app, 3, MUIM_CallHook, (ULONG)&about_btn_hook, 0);
+    DoMethod(gh, MUIM_Notify, MUIA_Pressed, FALSE, (ULONG)app, 3, MUIM_CallHook, (ULONG)&about_btn_hook, 1);
+    set(about_w, MUIA_Window_Open, TRUE);
+    return 0;
+}
+HOOKDEF(about_hook, about_func);
 
-    lbl_sel_d = TextObject,
-        MUIA_Text_Contents, "\33bSelected:",
-        MUIA_Text_SetMin, FALSE,
-    End;
-    if (!lbl_sel_d) return FALSE;
+/* ==== shared with the UniPrefs module: end =================================================================== */
 
-    /* Selection text fields */
-    txt_storage_sel = TextObject,
-        TextFrame,
-        MUIA_Text_Contents, "\33c(no selection)",
-        MUIA_Text_SetMin, FALSE,
-    End;
-    if (!txt_storage_sel) return FALSE;
+/* ---- the standalone program: menu, window, Quit -------------------------------------------------------------- */
 
-    txt_devs_sel = TextObject,
-        TextFrame,
-        MUIA_Text_Contents, "\33c(no selection)",
-        MUIA_Text_SetMin, FALSE,
-    End;
-    if (!txt_devs_sel) return FALSE;
+enum { MENU_ABOUT = 1, MENU_REFRESH, MENU_EIF_ABOUT, MENU_QUIT };
 
-    /* Selection sub-groups */
-    sel_grp_s = VGroup,
-        Child, lbl_sel_s,
-        Child, txt_storage_sel,
-    End;
-    if (!sel_grp_s) return FALSE;
+static struct NewMenu menu_data[] = {
+    { NM_TITLE, (STRPTR)"Project",                0,             0, 0, 0 },
+    { NM_ITEM,  (STRPTR)"About...",               (STRPTR)"?",   0, 0, (APTR)MENU_ABOUT },
+    { NM_ITEM,  (STRPTR)"About EditInterface...", 0,             0, 0, (APTR)MENU_EIF_ABOUT },
+    { NM_ITEM,  NM_BARLABEL,                      0,             0, 0, 0 },
+    { NM_ITEM,  (STRPTR)"Refresh",                (STRPTR)"R",   0, 0, (APTR)MENU_REFRESH },
+    { NM_ITEM,  NM_BARLABEL,                      0,             0, 0, 0 },
+    { NM_ITEM,  (STRPTR)"Quit",                   (STRPTR)"Q",   0, 0, (APTR)MENU_QUIT },
+    { NM_END,   0,                                0,             0, 0, 0 }
+};
 
-    sel_grp_d = VGroup,
-        Child, lbl_sel_d,
-        Child, txt_devs_sel,
-    End;
-    if (!sel_grp_d) return FALSE;
-
-    /* Action buttons */
+static Object *build_window(void)
+{
+    Object *btn_add, *btn_refresh, *btn_quit, *lv_s, *lv_d, *w;
+    lv_s = string_list();
+    lv_d = string_list();
+    if (!lv_s || !lv_d) return NULL;
+    get(lv_s, MUIA_Listview_List, &lst_storage);
+    get(lv_d, MUIA_Listview_List, &lst_devs);
+    txt_storage = TextObject, TextFrame, MUIA_Text_Contents, "\33c(no selection)", MUIA_Text_SetMin, FALSE, End;
+    txt_devs = TextObject, TextFrame, MUIA_Text_Contents, "\33c(no selection)", MUIA_Text_SetMin, FALSE, End;
     btn_add = SimpleButton("_Add >>");
-    if (!btn_add) return FALSE;
-
     btn_delete = SimpleButton("<< _Delete");
-    if (!btn_delete) return FALSE;
-
     btn_edit = SimpleButton("_Edit");
-    if (!btn_edit) return FALSE;
-
     btn_refresh = SimpleButton("_Refresh");
-    if (!btn_refresh) return FALSE;
-
-    /* Disable Edit if C:EditInterface does not exist */
-    {
-        BPTR editlock = Lock("C:EditInterface", ACCESS_READ);
-        if (editlock)
-        {
-            UnLock(editlock);
-            editif_exists = TRUE;
-        }
-        else
-        {
-            editif_exists = FALSE;
-        }
-        set(btn_edit, MUIA_Disabled, TRUE);
-    }
-
-    /* Left panel */
-    {
-        Object *storage_btn_grp;
-
-        storage_btn_grp = HGroup,
-            Child, btn_refresh,
-            Child, btn_add,
-        End;
-        if (!storage_btn_grp) return FALSE;
-
-        grp_storage = VGroup,
-            GroupFrameT("SYS:Storage/NetInterfaces"),
-            Child, lst_storage,
-            Child, sel_grp_s,
-            Child, storage_btn_grp,
-        End;
-    }
-    if (!grp_storage) return FALSE;
-
-    /* Right panel */
-    {
-        Object *devs_btn_grp;
-
-        devs_btn_grp = HGroup,
-            Child, btn_delete,
-            Child, btn_edit,
-        End;
-        if (!devs_btn_grp) return FALSE;
-
-        grp_devs = VGroup,
-            GroupFrameT("DEVS:NetInterfaces"),
-            Child, lst_devs,
-            Child, sel_grp_d,
-            Child, devs_btn_grp,
-        End;
-    }
-    if (!grp_devs) return FALSE;
-
-    /* Vertical bar */
-    vbar = RectangleObject,
-        MUIA_Rectangle_VBar, TRUE,
-        MUIA_FixWidth, 8,
-    End;
-    if (!vbar) return FALSE;
-
-    /* Both panels side by side */
-    hgrp_lists = HGroup,
-        Child, grp_storage,
-        Child, vbar,
-        Child, grp_devs,
-    End;
-    if (!hgrp_lists) return FALSE;
-
-    /* Title */
-    title_text = TextObject,
-        MUIA_Text_Contents, "\33b\33cNetwork Interface Manager",
-        MUIA_Text_SetMin, FALSE,
-        MUIA_Font, MUIV_Font_Big,
-    End;
-    if (!title_text) return FALSE;
-
-    /* Separators */
-    hbar1 = RectangleObject,
-        MUIA_Rectangle_HBar, TRUE,
-        MUIA_FixHeight, 8,
-    End;
-    if (!hbar1) return FALSE;
-
-    hbar2 = RectangleObject,
-        MUIA_Rectangle_HBar, TRUE,
-        MUIA_FixHeight, 4,
-    End;
-    if (!hbar2) return FALSE;
-
-    /* Buttons */
     btn_quit = SimpleButton("_Quit");
-    if (!btn_quit) return FALSE;
+    w = WindowObject, MUIA_Window_Title, "NetIfManager - Network Interfaces", MUIA_Window_ID, MAKE_ID('N','I','F','M'),
+        WindowContents, VGroup,
+            Child, TextObject, MUIA_Text_Contents, "\33b\33cNetwork Interface Manager", MUIA_Text_SetMin, FALSE,
+                MUIA_Font, MUIV_Font_Big, End,
+            Child, RectangleObject, MUIA_Rectangle_HBar, TRUE, MUIA_FixHeight, 8, End,
+            Child, HGroup,
+                Child, VGroup, GroupFrameT(PATH_STORAGE),
+                    Child, lv_s,
+                    Child, VGroup, Child, sel_label(), Child, txt_storage, End,
+                    Child, HGroup, Child, btn_refresh, Child, btn_add, End,
+                    End,
+                Child, RectangleObject, MUIA_Rectangle_VBar, TRUE, MUIA_FixWidth, 8, End,
+                Child, VGroup, GroupFrameT(PATH_DEVS),
+                    Child, lv_d,
+                    Child, VGroup, Child, sel_label(), Child, txt_devs, End,
+                    Child, HGroup, Child, btn_delete, Child, btn_edit, End,
+                    End,
+                End,
+            Child, RectangleObject, MUIA_Rectangle_HBar, TRUE, MUIA_FixHeight, 4, End,
+            Child, HGroup, Child, HSpace(0), Child, btn_quit, Child, HSpace(0), End,
+            End,
+        End;
+    if (!w) return NULL;
+    set(btn_edit, MUIA_Disabled, TRUE);
+    DoMethod(lst_storage, MUIM_Notify, MUIA_List_Active, MUIV_EveryTime, MUIV_Notify_Self, 3, MUIM_CallHook,
+             (ULONG)&sel_hook, 0);
+    DoMethod(lst_devs, MUIM_Notify, MUIA_List_Active, MUIV_EveryTime, MUIV_Notify_Self, 3, MUIM_CallHook,
+             (ULONG)&sel_hook, 1);
+    DoMethod(btn_refresh, MUIM_Notify, MUIA_Pressed, FALSE, MUIV_Notify_Self, 2, MUIM_CallHook, (ULONG)&refresh_hook);
+    DoMethod(btn_add, MUIM_Notify, MUIA_Pressed, FALSE, MUIV_Notify_Self, 2, MUIM_CallHook, (ULONG)&add_hook);
+    DoMethod(btn_delete, MUIM_Notify, MUIA_Pressed, FALSE, MUIV_Notify_Self, 2, MUIM_CallHook, (ULONG)&delete_hook);
+    DoMethod(btn_edit, MUIM_Notify, MUIA_Pressed, FALSE, MUIV_Notify_Self, 2, MUIM_CallHook, (ULONG)&edit_hook);
+    /* double-click: on the left list Add, on the right list Edit */
+    DoMethod(lv_s, MUIM_Notify, MUIA_Listview_DoubleClick, TRUE, MUIV_Notify_Self, 2, MUIM_CallHook, (ULONG)&add_hook);
+    DoMethod(lv_d, MUIM_Notify, MUIA_Listview_DoubleClick, TRUE, MUIV_Notify_Self, 2, MUIM_CallHook, (ULONG)&edit_hook);
+    DoMethod(btn_quit, MUIM_Notify, MUIA_Pressed, FALSE, MUIV_Notify_Application, 2, MUIM_Application_ReturnID,
+             MUIV_Application_ReturnID_Quit);
+    DoMethod(w, MUIM_Notify, MUIA_Window_CloseRequest, TRUE, MUIV_Notify_Application, 2, MUIM_Application_ReturnID,
+             MUIV_Application_ReturnID_Quit);
+    return w;
+}
 
-    hgrp_buttons = HGroup,
-        Child, HSpace(0),
-        Child, btn_quit,
-        Child, HSpace(0),
-    End;
-    if (!hgrp_buttons) return FALSE;
-
-    /* Main vertical group */
-    vgrp_main = VGroup,
-        Child, title_text,
-        Child, hbar1,
-        Child, hgrp_lists,
-        Child, hbar2,
-        Child, hgrp_buttons,
-    End;
-    if (!vgrp_main) return FALSE;
-
-    /* Window */
-    window = WindowObject,
-        MUIA_Window_Title, "NetIfManager - Network Interfaces",
-        MUIA_Window_ID, MAKE_ID('N','I','F','M'),
-        WindowContents, vgrp_main,
-    End;
-    if (!window) return FALSE;
-
-    /* Application */
+int main(void)
+{
+    ULONG sigs = 0, open = 0;
+    int rc = RETURN_FAIL;
+    if (!(MUIMasterBase = OpenLibrary((STRPTR)MUIMASTER_NAME, 19))) {
+        PutStr((STRPTR)"Cannot open muimaster.library v19\n");
+        return RETURN_FAIL;
+    }
+    win = build_window();
     app = ApplicationObject,
         MUIA_Application_Title, "NetIfManager",
-        MUIA_Application_Version, (ULONG)VersionTag + 6,
+        MUIA_Application_Version, (ULONG)VersionTag,
         MUIA_Application_Copyright, "(c)2026",
         MUIA_Application_Author, "Renaud Schweingruber",
         MUIA_Application_Description, "Network Interface Manager",
         MUIA_Application_Base, "NETIFMGR",
-        MUIA_Application_Menu, MenuData,
-        SubWindow, window,
-    End;
-
-    return (BOOL)(app != NULL);
-}
-
-/*---------------------------------------------------------------*/
-/* Main                                                           */
-/*---------------------------------------------------------------*/
-
-int main(int argc, char **argv)
-{
-    BOOL running = TRUE;
-    ULONG signals;
-    ULONG open;
-
-    MUIMasterBase = OpenLibrary(MUIMASTER_NAME, 19);
-    if (!MUIMasterBase)
-    {
-        PutStr("Cannot open muimaster.library v19\n");
-        return RETURN_FAIL;
-    }
-
-    if (!BuildApp())
-    {
-        PutStr("Cannot create application.\n");
+        MUIA_Application_Menu, (ULONG)menu_data,
+        win ? SubWindow : TAG_IGNORE, (ULONG)win,
+        End;
+    if (!app || !win) {
+        PutStr((STRPTR)"Cannot create application.\n");
         if (app) MUI_DisposeObject(app);
+        else if (win) MUI_DisposeObject(win);
         CloseLibrary(MUIMasterBase);
         return RETURN_FAIL;
     }
-
-    /* Notifications */
-    DoMethod(window, MUIM_Notify,
-        MUIA_Window_CloseRequest, TRUE,
-        app, 2,
-        MUIM_Application_ReturnID,
-        MUIV_Application_ReturnID_Quit);
-
-    DoMethod(lst_storage, MUIM_Notify,
-        MUIA_List_Active, MUIV_EveryTime,
-        app, 2,
-        MUIM_Application_ReturnID, ID_STORAGE_LIST);
-
-    DoMethod(lst_devs, MUIM_Notify,
-        MUIA_List_Active, MUIV_EveryTime,
-        app, 2,
-        MUIM_Application_ReturnID, ID_DEVS_LIST);
-
-    DoMethod(app, MUIM_Notify,
-        MUIA_Application_MenuAction, ID_ABOUT,
-        app, 2,
-        MUIM_Application_ReturnID, ID_ABOUT);
-
-    DoMethod(app, MUIM_Notify,
-        MUIA_Application_MenuAction, ID_REFRESH,
-        app, 2,
-        MUIM_Application_ReturnID, ID_REFRESH);
-
-    DoMethod(app, MUIM_Notify,
-        MUIA_Application_MenuAction, ID_QUIT,
-        app, 2,
-        MUIM_Application_ReturnID,
-        MUIV_Application_ReturnID_Quit);
-
-    DoMethod(btn_refresh, MUIM_Notify,
-        MUIA_Pressed, FALSE,
-        app, 2,
-        MUIM_Application_ReturnID, ID_REFRESH);
-
-    DoMethod(btn_quit, MUIM_Notify,
-        MUIA_Pressed, FALSE,
-        app, 2,
-        MUIM_Application_ReturnID,
-        MUIV_Application_ReturnID_Quit);
-
-    DoMethod(btn_add, MUIM_Notify,
-        MUIA_Pressed, FALSE,
-        app, 2,
-        MUIM_Application_ReturnID, ID_ADD);
-
-    DoMethod(btn_delete, MUIM_Notify,
-        MUIA_Pressed, FALSE,
-        app, 2,
-        MUIM_Application_ReturnID, ID_DELETE);
-
-    DoMethod(btn_edit, MUIM_Notify,
-        MUIA_Pressed, FALSE,
-        app, 2,
-        MUIM_Application_ReturnID, ID_EDIT);
-
-    /* Double-click on left list = Add */
-    DoMethod(lst_storage, MUIM_Notify,
-        MUIA_Listview_DoubleClick, TRUE,
-        app, 2,
-        MUIM_Application_ReturnID, ID_ADD);
-
-    /* Double-click on right list = Edit */
-    DoMethod(lst_devs, MUIM_Notify,
-        MUIA_Listview_DoubleClick, TRUE,
-        app, 2,
-        MUIM_Application_ReturnID, ID_EDIT);
-
-    /* Initial scan */
-    ScanDirectory(lst_storage, PATH_STORAGE);
-    ScanDirectory(lst_devs, PATH_DEVS);
-    UpdateDevsButtons();
-
-    /* Open window */
-    set(window, MUIA_Window_Open, TRUE);
-
-    get(window, MUIA_Window_Open, &open);
-    if (!open)
-    {
-        PutStr("Cannot open window.\n");
-        MUI_DisposeObject(app);
-        CloseLibrary(MUIMasterBase);
-        return RETURN_FAIL;
+    DoMethod(app, MUIM_Notify, MUIA_Application_MenuAction, MENU_ABOUT, (ULONG)app, 2, MUIM_CallHook, (ULONG)&about_hook);
+    DoMethod(app, MUIM_Notify, MUIA_Application_MenuAction, MENU_EIF_ABOUT, (ULONG)app, 2, MUIM_CallHook,
+             (ULONG)&eif_about_hook);
+    DoMethod(app, MUIM_Notify, MUIA_Application_MenuAction, MENU_REFRESH, (ULONG)app, 2, MUIM_CallHook,
+             (ULONG)&refresh_hook);
+    DoMethod(app, MUIM_Notify, MUIA_Application_MenuAction, MENU_QUIT, (ULONG)app, 2, MUIM_Application_ReturnID,
+             MUIV_Application_ReturnID_Quit);
+    refresh_func(&refresh_hook, NULL, NULL);
+    set(win, MUIA_Window_Open, TRUE);
+    get(win, MUIA_Window_Open, &open);
+    if (!open) PutStr((STRPTR)"Cannot open window.\n");
+    else {
+        while ((LONG)DoMethod(app, MUIM_Application_NewInput, (ULONG)&sigs) != MUIV_Application_ReturnID_Quit)
+            if (sigs && ((sigs = Wait(sigs | SIGBREAKF_CTRL_C)) & SIGBREAKF_CTRL_C)) break;
+        rc = RETURN_OK;
     }
-
-    /* Main loop */
-    while (running)
-    {
-        ULONG id;
-
-        id = DoMethod(app, MUIM_Application_NewInput, &signals);
-
-        switch (id)
-        {
-            case MUIV_Application_ReturnID_Quit:
-                running = FALSE;
-                break;
-
-            case ID_ABOUT:
-            {
-                Object *aboutwin;
-                Object *abouttext;
-                Object *btnok;
-                Object *btngithub;
-                Object *aboutgrp;
-                Object *aboutbtns;
-                BOOL aboutopen = TRUE;
-                ULONG aboutsigs;
-
-                abouttext = TextObject,
-                    MUIA_Text_Contents,
-                        "\33c\33bNetIfManager 1.2\33n\n"
-                        "Network Interface Manager\n\n"
-                        "Renaud Schweingruber\n"
-                        "renaud.schweingruber@protonmail.com\n\n"
-                        "https://github.com/TuKo1982/NetIfManager",
-                    MUIA_Text_SetMin, TRUE,
-                End;
-
-                btnok = SimpleButton("_OK");
-                btngithub = SimpleButton("_Visit GitHub");
-
-                aboutbtns = HGroup,
-                    MUIA_Group_SameSize, TRUE,
-                    Child, btngithub,
-                    Child, btnok,
-                End;
-
-                aboutgrp = VGroup,
-                    Child, abouttext,
-                    Child, aboutbtns,
-                End;
-
-                aboutwin = WindowObject,
-                    MUIA_Window_Title, "About NetIfManager",
-                    MUIA_Window_ID, MAKE_ID('A','B','O','T'),
-                    MUIA_Window_RefWindow, window,
-                    WindowContents, aboutgrp,
-                End;
-
-                if (aboutwin)
-                {
-                    DoMethod(app, OM_ADDMEMBER, aboutwin);
-
-                    DoMethod(aboutwin, MUIM_Notify,
-                        MUIA_Window_CloseRequest, TRUE,
-                        app, 2,
-                        MUIM_Application_ReturnID, 0xAB01);
-
-                    DoMethod(btnok, MUIM_Notify,
-                        MUIA_Pressed, FALSE,
-                        app, 2,
-                        MUIM_Application_ReturnID, 0xAB01);
-
-                    DoMethod(btngithub, MUIM_Notify,
-                        MUIA_Pressed, FALSE,
-                        app, 2,
-                        MUIM_Application_ReturnID, 0xAB02);
-
-                    set(aboutwin, MUIA_Window_Open, TRUE);
-
-                    while (aboutopen)
-                    {
-                        ULONG aid;
-                        aid = DoMethod(app, MUIM_Application_NewInput, &aboutsigs);
-
-                        switch (aid)
-                        {
-                            case 0xAB01:
-                                aboutopen = FALSE;
-                                break;
-
-                            case 0xAB02:
-                                Execute((STRPTR)"C:OpenURL https://github.com/TuKo1982/NetIfManager", 0, 0);
-                                aboutopen = FALSE;
-                                break;
-
-                            case MUIV_Application_ReturnID_Quit:
-                                aboutopen = FALSE;
-                                running = FALSE;
-                                break;
-                        }
-
-                        if (aboutopen && aboutsigs)
-                            Wait(aboutsigs);
-                    }
-
-                    set(aboutwin, MUIA_Window_Open, FALSE);
-                    DoMethod(app, OM_REMMEMBER, aboutwin);
-                    MUI_DisposeObject(aboutwin);
-                }
-                break;
-            }
-
-            case ID_REFRESH:
-                ScanDirectory(lst_storage, PATH_STORAGE);
-                ScanDirectory(lst_devs, PATH_DEVS);
-                UpdateDevsButtons();
-                set(txt_storage_sel, MUIA_Text_Contents,
-                    (ULONG)"\33c(no selection)");
-                set(txt_devs_sel, MUIA_Text_Contents,
-                    (ULONG)"\33c(no selection)");
-                break;
-
-            case ID_STORAGE_LIST:
-            {
-                STRPTR entry = NULL;
-                DoMethod(lst_storage, MUIM_List_GetEntry,
-                    MUIV_List_GetEntry_Active, &entry);
-                if (entry)
-                {
-                    char buf[512];
-                    char devname[128];
-                    char verstr[256];
-
-                    if (GetDeviceName(entry, PATH_STORAGE, devname, sizeof(devname)))
-                    {
-                        if (GetDeviceVersion(devname, verstr, sizeof(verstr)))
-                            sprintf(buf, "\33c\33b%s", verstr);
-                        else
-                            sprintf(buf, "\33c\33b%s", devname);
-                    }
-                    else
-                        sprintf(buf, "\33c\33b%s", entry);
-
-                    set(txt_storage_sel,
-                        MUIA_Text_Contents, (ULONG)buf);
-                }
-                break;
-            }
-
-            case ID_DEVS_LIST:
-            {
-                STRPTR entry = NULL;
-                DoMethod(lst_devs, MUIM_List_GetEntry,
-                    MUIV_List_GetEntry_Active, &entry);
-                if (entry)
-                {
-                    char buf[512];
-                    char devname[128];
-                    char verstr[256];
-
-                    if (GetDeviceName(entry, PATH_DEVS, devname, sizeof(devname)))
-                    {
-                        if (GetDeviceVersion(devname, verstr, sizeof(verstr)))
-                            sprintf(buf, "\33c\33b%s", verstr);
-                        else
-                            sprintf(buf, "\33c\33b%s", devname);
-                    }
-                    else
-                        sprintf(buf, "\33c\33b%s", entry);
-
-                    set(txt_devs_sel,
-                        MUIA_Text_Contents, (ULONG)buf);
-                }
-                break;
-            }
-
-            case ID_ADD:
-            {
-                STRPTR entry = NULL;
-                DoMethod(lst_storage, MUIM_List_GetEntry,
-                    MUIV_List_GetEntry_Active, &entry);
-                if (entry && strcmp(entry, "(empty)") != 0
-                          && strcmp(entry, "(directory not found)") != 0)
-                {
-                    CopyInterface(entry);
-                    ScanDirectory(lst_devs, PATH_DEVS);
-                    UpdateDevsButtons();
-                    set(txt_devs_sel, MUIA_Text_Contents,
-                        (ULONG)"\33c(no selection)");
-                }
-                break;
-            }
-
-            case ID_DELETE:
-            {
-                STRPTR entry = NULL;
-                DoMethod(lst_devs, MUIM_List_GetEntry,
-                    MUIV_List_GetEntry_Active, &entry);
-                if (entry && strcmp(entry, "(empty)") != 0
-                          && strcmp(entry, "(directory not found)") != 0)
-                {
-                    DeleteInterface(entry);
-                    ScanDirectory(lst_devs, PATH_DEVS);
-                    UpdateDevsButtons();
-                    set(txt_devs_sel, MUIA_Text_Contents,
-                        (ULONG)"\33c(no selection)");
-                }
-                break;
-            }
-
-            case ID_EDIT:
-            {
-                STRPTR entry = NULL;
-                DoMethod(lst_devs, MUIM_List_GetEntry,
-                    MUIV_List_GetEntry_Active, &entry);
-                if (entry && strcmp(entry, "(empty)") != 0
-                          && strcmp(entry, "(directory not found)") != 0)
-                {
-                    char cmd[512];
-                    sprintf(cmd, "C:EditInterface \"%s/%s\"",
-                        PATH_DEVS, entry);
-                    SystemTags(cmd, TAG_DONE);
-                }
-                break;
-            }
-        }
-
-        if (running && signals)
-            Wait(signals);
-    }
-
-    /* Cleanup */
-    set(window, MUIA_Window_Open, FALSE);
-    MUI_DisposeObject(app);
+    set(win, MUIA_Window_Open, FALSE);
+    MUI_DisposeObject(app);                               /* the editor and About windows are members: they go too */
     CloseLibrary(MUIMasterBase);
-
-    return RETURN_OK;
+    return rc;
 }

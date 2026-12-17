@@ -13,9 +13,9 @@ NetIfManager provides a graphical interface to manage network interfaces on Amig
 - **Dual-panel interface** — stored interfaces on the left, active interfaces on the right
 - **Add interface** — copy an interface (and its icon) from storage to DEVS: with a single click or double-click
 - **Remove interface** — delete an interface (and its icon) from DEVS:
-- **Edit interface** — edit an active interface via `C:EditInterface` (button or double-click on the right list)
+- **Edit interface** — EditInterface is built in: Edit (or a double-click on the right list) opens its window on the interface (General and Advanced tabs: device, unit, Static IP / DHCP / Auto / Fast Auto, address, netmask, gateway, DNS, domain, buffers, debug, filter, init delay), which also writes `DEVS:Internet/routes` and `DEVS:Internet/name_resolution`; with DHCP it shows the live values from `ShowNetStatus`
 - **Device identification** — displays the underlying network device name and version for each selected interface
-- **Smart button states** — Delete and Edit buttons are automatically disabled when the active interface list is empty; Edit is also disabled if `C:EditInterface` is not installed
+- **Smart button states** — Delete and Edit buttons are automatically disabled when the active interface list is empty
 - **Refresh** — rescan both directories at any time
 - **Keyboard shortcuts** — Amiga+R (Refresh), Amiga+Q (Quit), Amiga+? (About)
 - **About window** — with author information and a link to the GitHub repository
@@ -29,7 +29,6 @@ NetIfManager provides a graphical interface to manage network interfaces on Amig
 - AmigaOS 3.0 or later
 - MUI 3.8+ (muimaster.library v19)
 - A TCP/IP stack with network interfaces in `SYS:Storage/NetInterfaces` and `DEVS:NetInterfaces`
-- Optional: `C:EditInterface` for interface editing functionality
 
 ## Building from source
 
@@ -58,8 +57,7 @@ If the compiler is not in your `PATH`, give its full path: `make CC=/path/to/m68
 
 1. Copy `NetIfManager` to a location of your choice (e.g. `SYS:Tools/`)
 2. Ensure MUI 3.8+ is installed
-3. Optionally install `C:EditInterface` for interface editing support
-4. Run from Shell or Workbench
+3. Run from Shell or Workbench
 
 ## Usage
 
@@ -67,7 +65,7 @@ If the compiler is not in your `PATH`, give its full path: `make CC=/path/to/m68
 - Click **Refresh** or press Amiga+R to rescan both directories
 - Click **Add >>** (or double-click in the left list) to copy an interface to `DEVS:NetInterfaces`
 - Click **<< Delete** to remove an interface from `DEVS:NetInterfaces`
-- Click **Edit** (or double-click in the right list) to edit an active interface with `C:EditInterface`
+- Click **Edit** (or double-click in the right list) to edit an active interface; **Save** writes it, **Cancel** closes without saving
 - Access **About** from the Project menu
 
 ## File structure
@@ -79,6 +77,14 @@ If the compiler is not in your `PATH`, give its full path: `make CC=/path/to/m68
 | `README.md` | This file |
 
 ## Changelog
+
+### v1.3 (17.12.2026)
+- Aligned with the NetIfManager module of UniPrefs (module 0.5): same code for the lists, Add, Delete, Edit and About
+- EditInterface built in: Edit opens its window, `C:EditInterface` is no longer needed
+- Lines of the interface file, `routes` and `name_resolution` that the editor does not know are kept on Save (EditInterface 1.2 dropped them)
+- Long lines are read whole, and a failed write is reported
+- New menu item: About EditInterface...
+- Built with GCC 6.5 (SAS/C dropped)
 
 ### v1.2 (08.02.2026)
 - Quit button centered in the window
