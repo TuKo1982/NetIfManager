@@ -8,8 +8,9 @@
 ** DEVS:NetInterfaces/<name>, DEVS:Internet/routes and DEVS:Internet/name_resolution, with the live DHCP values
 ** from ShowNetStatus. C:EditInterface is no longer needed.
 **
-** The code between the two "shared with the UniPrefs module" markers is the UniPrefs NetIfManager module's
-** (modules/Other/NetIfManager, module 0.5) as it is: keep both in step.
+** The program and the UniPrefs NetIfManager module (modules/Other/NetIfManager, module 0.6) are kept in sync:
+** the code between the two "shared with the UniPrefs module" markers is the module's as it is, and NIM_VERSION
+** is the same in both (the About window shows it). Change both together.
 **
 ** EditInterface 1.2 bugs not copied: 1 Save dropped every line it does not know (other keywords of the interface
 ** file, other routes, other name_resolution lines, a 4th nameserver): kept here, after the known ones; 2 lines
@@ -874,7 +875,7 @@ static Object *sel_label(void)
     return TextObject, MUIA_Text_Contents, "\33bSelected:", MUIA_Text_SetMin, FALSE, End;
 }
 
-/* About... (NetIfManager 1.2's own window) */
+/* About... (the NetIfManager program's own window) */
 static Object *about_w;
 HOOK(about_close_func)
 {
@@ -906,7 +907,7 @@ HOOK(about_func)
         MUIA_Window_RefWindow, win,
         WindowContents, VGroup,
             Child, TextObject, MUIA_Text_Contents,
-                "\33c\33bNetIfManager 1.2\33n\nNetwork Interface Manager\n\nRenaud Schweingruber\n"
+                "\33c\33bNetIfManager " NIM_VERSION "\33n\nNetwork Interface Manager\n\nRenaud Schweingruber\n"
                 "renaud.schweingruber@protonmail.com\n\nhttps://github.com/TuKo1982/NetIfManager",
                 MUIA_Text_SetMin, TRUE, End,
             Child, HGroup, MUIA_Group_SameSize, TRUE,
