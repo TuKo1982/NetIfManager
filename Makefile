@@ -1,5 +1,5 @@
 # Makefile for NetIfManager
-# Compiler: GCC m68k-amigaos (bebbo amiga-gcc / ApolloCrossDev)
+# Compiler: GCC 6.5 m68k-amigaos (bebbo amiga-gcc)
 #
 # Usage: make          (compile and link)
 #        make clean    (remove generated files)

@@ -2,7 +2,7 @@
 
 A MUI-based network interface manager for AmigaOS 3.x.
 
-![AmigaOS](https://img.shields.io/badge/AmigaOS-3.x-blue) ![MUI](https://img.shields.io/badge/MUI-3.8+-green) ![SAS/C](https://img.shields.io/badge/SAS%2FC-6.x-orange) ![GCC](https://img.shields.io/badge/GCC-m68k--amigaos-orange)
+![AmigaOS](https://img.shields.io/badge/AmigaOS-3.x-blue) ![MUI](https://img.shields.io/badge/MUI-3.8+-green) ![GCC](https://img.shields.io/badge/GCC-6.5_m68k--amigaos-orange)
 
 ## Overview
 
@@ -33,36 +33,13 @@ NetIfManager provides a graphical interface to manage network interfaces on Amig
 
 ## Building from source
 
-NetIfManager builds with SAS/C on the Amiga, or with GCC as a cross-compiler.
+NetIfManager is built with GCC 6.5 (m68k-amigaos) as a cross-compiler.
 
-### SAS/C
+### Prerequisites
 
-#### Prerequisites
+- GCC 6.5 `m68k-amigaos-gcc` ([amiga-gcc](https://github.com/bebbo/amiga-gcc)) with libnix, the NDK and the MUI headers and `libmui`
 
-- SAS/C 6.x
-- MUI developer headers installed in `MUI:Developer/C/Include`
-
-#### Compilation
-
-```
-sc LINK NOSTKCHK DATA=NEAR INCLUDEDIR=MUI:Developer/C/Include NetIfManager.c PNAME=NetIfManager
-```
-
-or with the provided `SMakefile`:
-
-```
-smake
-```
-
-**Note:** Do not compile from `RAM:` — SAS/C cannot create intermediate files on the RAM disk. Use a real filesystem volume (DH0:, DH1:, etc.).
-
-### GCC (cross-compilation)
-
-#### Prerequisites
-
-- `m68k-amigaos-gcc` ([amiga-gcc](https://github.com/bebbo/amiga-gcc)) with libnix, the NDK and the MUI headers and `libmui`
-
-#### Compilation
+### Compilation
 
 ```
 make
@@ -98,7 +75,7 @@ If the compiler is not in your `PATH`, give its full path: `make CC=/path/to/m68
 | File | Description |
 |---|---|
 | `NetIfManager.c` | Main source code |
-| `SMakefile` | Makefile for SAS/C (`smake`) |
+| `Makefile` | Makefile for GCC (`make`) |
 | `README.md` | This file |
 
 ## Changelog

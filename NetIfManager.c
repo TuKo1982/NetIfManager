@@ -1,13 +1,9 @@
 /*
 ** NetIfManager.c
 ** MUI 3.8 Application for AmigaOS
-** Compiler : SAS/C 6.x or GCC (m68k-amigaos)
+** Compiler : GCC 6.5 (m68k-amigaos)
 **
-** Build (SAS/C):
-**   sc NOSTKCHK DATA=NEAR INCLUDEDIR=MUI:Developer/C/Include NetIfManager.c
-**   slink FROM LIB:c.o NetIfManager.o TO NetIfManager LIB LIB:amiga.lib NOICONS
-**
-** Build (GCC): make   (see Makefile)
+** Build: make   (see Makefile)
 */
 
 #include <exec/types.h>
@@ -22,12 +18,7 @@
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/intuition.h>
-#ifdef __SASC
-#include <clib/muimaster_protos.h>
-#include <pragmas/muimaster_pragmas.h>
-#else
 #include <proto/muimaster.h>
-#endif
 #include <clib/alib_protos.h>
 
 #include <string.h>
