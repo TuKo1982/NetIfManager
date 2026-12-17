@@ -8,7 +8,7 @@
 ** DEVS:NetInterfaces/<name>, DEVS:Internet/routes and DEVS:Internet/name_resolution, with the live DHCP values
 ** from ShowNetStatus. C:EditInterface is no longer needed.
 **
-** The program and the UniPrefs NetIfManager module (modules/Other/NetIfManager, module 0.6) are kept in sync:
+** The program and the UniPrefs NetIfManager module (modules/Other/NetIfManager, module 0.7) are kept in sync:
 ** the code between the two "shared with the UniPrefs module" markers is the module's as it is, and NIM_VERSION
 ** is the same in both (the About window shows it). Change both together.
 **
@@ -40,7 +40,7 @@
 #define MAKE_ID(a,b,c,d) ((ULONG)(a)<<24|(ULONG)(b)<<16|(ULONG)(c)<<8|(ULONG)(d))
 #endif
 
-#define NIM_VERSION "1.3"
+#define NIM_VERSION "1.4"
 static const char VersionTag[] = "$VER: NetIfManager " NIM_VERSION " (17.12.2026) Renaud Schweingruber";
 
 struct Library *MUIMasterBase = NULL;
@@ -415,6 +415,19 @@ void eif_live_summary(EifCfg *c, const char *ifname, const u8 *b, u32 len)
 static Object *lst_storage, *lst_devs, *txt_storage, *txt_devs, *btn_delete, *btn_edit;
 static char sel_txt[2][300];
 
+/* a command run and waited for, its input and output on NIL:: a failing command (ShowNetStatus on an interface
+ * that is not up, Version, Copy) opens no output window when the program was started from Workbench; a ">file" in
+ * the command still goes to that file. Its return code, -1 = not started */
+static LONG run_quiet(const char *cmd)
+{
+    BPTR in = Open((STRPTR)"NIL:", MODE_OLDFILE), out = Open((STRPTR)"NIL:", MODE_NEWFILE);
+    LONG rc = -1;
+    if (in && out) rc = SystemTags((STRPTR)cmd, SYS_Input, in, SYS_Output, out, TAG_DONE);
+    if (in) Close(in);
+    if (out) Close(out);
+    return rc;
+}
+
 /* the device= line of an interface file */
 static int device_name(const char *ifname, const char *dir, char *dev, int len)
 {
@@ -445,7 +458,7 @@ static int device_version(const char *dev, char *ver, int len)
     BPTR fh;
     int found = 0;
     snprintf(cmd, sizeof(cmd), "Version DEVS:Networks/%s >%s", dev, tmp);
-    SystemTags((STRPTR)cmd, TAG_DONE);
+    run_quiet(cmd);
     if ((fh = Open((STRPTR)tmp, MODE_OLDFILE)) != 0) {
         if (FGets(fh, (STRPTR)line, sizeof(line))) {
             int l = strlen(line);
@@ -544,9 +557,9 @@ HOOK(add_func)                           /* the file and its icon into DEVS:NetI
     DoMethod(lst_storage, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
     if (!real_entry(e)) return 0;
     snprintf(cmd, sizeof(cmd), "Copy \"%s/%s\" \"%s/%s\" QUIET", PATH_STORAGE, e, PATH_DEVS, e);
-    if (SystemTags((STRPTR)cmd, TAG_DONE) == 0) {
+    if (run_quiet(cmd) == 0) {
         snprintf(cmd, sizeof(cmd), "Copy \"%s/%s.info\" \"%s/%s.info\" QUIET", PATH_STORAGE, e, PATH_DEVS, e);
-        SystemTags((STRPTR)cmd, TAG_DONE);
+        run_quiet(cmd);
     }
     scan(lst_devs, PATH_DEVS);
     devs_buttons();
@@ -605,7 +618,7 @@ static u8 *eif_sns(const char *ifname, u32 *len)
     u8 *b = NULL;
     snprintf(cmd, sizeof cmd, ifname ? "ShowNetStatus %s >" EIF_TMP : "ShowNetStatus >" EIF_TMP, ifname);
     *len = 0;
-    if (SystemTags((STRPTR)cmd, TAG_DONE) != 0 || !io_load(EIF_TMP, &b, len)) b = NULL;
+    if (run_quiet(cmd) != 0 || !io_load(EIF_TMP, &b, len)) b = NULL;
     DeleteFile((STRPTR)EIF_TMP);
     return b;
 }
@@ -858,7 +871,7 @@ HOOK(eif_about_func)
     if (!MUI_Request(app, win, 0, (STRPTR)"About EditInterface", (STRPTR)"*_OK|_GitHub",
                      (STRPTR)"EditInterface 1.2\n\nRoadshow network interface editor\n\nAuthor: Renaud Schweingruber\n"
                              "Email: renaud.schweingruber@protonmail.com\nGitHub: https://github.com/TuKo1982/EditInterface"))
-        SystemTags((STRPTR)"OpenURL https://github.com/TuKo1982/EditInterface", TAG_DONE);
+        run_quiet("OpenURL https://github.com/TuKo1982/EditInterface");
     return 0;
 }
 HOOKDEF(eif_about_hook, eif_about_func);
@@ -892,7 +905,7 @@ HOOKDEF(about_close_hook, about_close_func);
 HOOK(about_btn_func)                     /* 0: OK, 1: Visit GitHub */
 {
     (void)h; (void)o;
-    if (args[0]) Execute((STRPTR)"C:OpenURL https://github.com/TuKo1982/NetIfManager", 0, 0);
+    if (args[0]) run_quiet("C:OpenURL https://github.com/TuKo1982/NetIfManager");
     DoMethod(app, MUIM_Application_PushMethod, (ULONG)app, 2, MUIM_CallHook, (ULONG)&about_close_hook);
     return 0;
 }
