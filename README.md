@@ -78,6 +78,10 @@ If the compiler is not in your `PATH`, give its full path: `make CC=/path/to/m68
 
 ## Changelog
 
+### v1.5 (17.12.2026)
+- In sync with EditInterface 1.3: the built-in editor is EditInterface 1.3's code, and About EditInterface... shows 1.3
+- In sync with the UniPrefs NetIfManager module 0.8
+
 ### v1.4 (17.12.2026)
 - No more output window: the commands run in the background (ShowNetStatus, Version, Copy, OpenURL) have their input and output on NIL:, so double-clicking an interface that is not online no longer opens a window saying ShowNetStatus failed
 - The About window shows the program's version; in sync with the UniPrefs NetIfManager module 0.7

@@ -8,9 +8,9 @@
 ** DEVS:NetInterfaces/<name>, DEVS:Internet/routes and DEVS:Internet/name_resolution, with the live DHCP values
 ** from ShowNetStatus. C:EditInterface is no longer needed.
 **
-** The program and the UniPrefs NetIfManager module (modules/Other/NetIfManager, module 0.7) are kept in sync:
-** the code between the two "shared with the UniPrefs module" markers is the module's as it is, and NIM_VERSION
-** is the same in both (the About window shows it). Change both together.
+** The program, the UniPrefs NetIfManager module (module 0.8) and the EditInterface program are kept in sync: the
+** blocks between the "shared P1/P2/P3" markers are the module's as they are (UniPrefs tools/sync_apps.py copies
+** and checks them), NIM_VERSION is the same here and in the module, EIF_VERSION (in P1) is EditInterface's.
 **
 ** EditInterface 1.2 bugs not copied: 1 Save dropped every line it does not know (other keywords of the interface
 ** file, other routes, other name_resolution lines, a 4th nameserver): kept here, after the known ones; 2 lines
@@ -40,7 +40,7 @@
 #define MAKE_ID(a,b,c,d) ((ULONG)(a)<<24|(ULONG)(b)<<16|(ULONG)(c)<<8|(ULONG)(d))
 #endif
 
-#define NIM_VERSION "1.4"
+#define NIM_VERSION "1.5"
 static const char VersionTag[] = "$VER: NetIfManager " NIM_VERSION " (17.12.2026) Renaud Schweingruber";
 
 struct Library *MUIMasterBase = NULL;
@@ -77,11 +77,12 @@ static int io_load(const char *path, u8 **buf, u32 *len)
 #define PATH_STORAGE "SYS:Storage/NetInterfaces"
 #define PATH_DEVS    "DEVS:NetInterfaces"
 
-/* ==== shared with the UniPrefs module: begin ================================================================= */
+/* ==== shared P1 EditInterface core (UniPrefs module, NetIfManager, EditInterface): begin */
 
 /* ---- EditInterface's reader and writer (pure: tested on the PC) ---------------------------------------------- */
 
-#define EIF_VER  "EditInterface 1.3"    /* the header line written: 1.2's, one up for the kept lines */
+#define EIF_VERSION "1.3"                /* the EditInterface program this code is in step with: its About, the header */
+#define EIF_VER  "EditInterface " EIF_VERSION   /* the header line written (1.2 wrote 1.2) */
 #define EIF_STR  256                     /* MAX_STR */
 #define EIF_KEEP 2048                    /* the lines kept of one file */
 
@@ -412,8 +413,9 @@ void eif_live_summary(EifCfg *c, const char *ifname, const u8 *b, u32 len)
     }
 }
 
-static Object *lst_storage, *lst_devs, *txt_storage, *txt_devs, *btn_delete, *btn_edit;
-static char sel_txt[2][300];
+/* ==== shared P1 EditInterface core (UniPrefs module, NetIfManager, EditInterface): end */
+
+/* ==== shared P2 EditInterface window (UniPrefs module, NetIfManager, EditInterface): begin */
 
 /* a command run and waited for, its input and output on NIL:: a failing command (ShowNetStatus on an interface
  * that is not up, Version, Copy) opens no output window when the program was started from Workbench; a ">file" in
@@ -427,163 +429,6 @@ static LONG run_quiet(const char *cmd)
     if (out) Close(out);
     return rc;
 }
-
-/* the device= line of an interface file */
-static int device_name(const char *ifname, const char *dir, char *dev, int len)
-{
-    char path[256], line[256];
-    BPTR fh;
-    int found = 0;
-    snprintf(path, sizeof(path), "%s/%s", dir, ifname);
-    if (!(fh = Open((STRPTR)path, MODE_OLDFILE))) return 0;
-    while (FGets(fh, (STRPTR)line, sizeof(line))) {
-        if (!Strnicmp((STRPTR)line, (STRPTR)"device=", 7)) {
-            char *p = line + 7;
-            int l = strlen(p);
-            while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r' || p[l - 1] == ' ')) p[--l] = 0;
-            snprintf(dev, len, "%s", p);
-            found = 1;
-            break;
-        }
-    }
-    Close(fh);
-    return found;
-}
-
-/* "ethernet.device 4.372": what Version says of DEVS:Networks/<device> */
-static int device_version(const char *dev, char *ver, int len)
-{
-    static const char tmp[] = "T:netifmgr_ver.tmp";
-    char cmd[256], line[256];
-    BPTR fh;
-    int found = 0;
-    snprintf(cmd, sizeof(cmd), "Version DEVS:Networks/%s >%s", dev, tmp);
-    run_quiet(cmd);
-    if ((fh = Open((STRPTR)tmp, MODE_OLDFILE)) != 0) {
-        if (FGets(fh, (STRPTR)line, sizeof(line))) {
-            int l = strlen(line);
-            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = 0;
-            snprintf(ver, len, "%s", line);
-            found = 1;
-        }
-        Close(fh);
-    }
-    DeleteFile((STRPTR)tmp);
-    return found;
-}
-
-static int real_entry(const char *e)
-{
-    return e && strcmp(e, "(empty)") && strcmp(e, "(directory not found)");
-}
-
-static void devs_buttons(void)
-{
-    char *e = NULL;
-    LONG n = 0;
-    int has = 0;
-    get(lst_devs, MUIA_List_Entries, &n);
-    if (n > 0) {
-        DoMethod(lst_devs, MUIM_List_GetEntry, 0, (ULONG)&e);
-        has = real_entry(e);
-    }
-    set(btn_delete, MUIA_Disabled, !has);
-    set(btn_edit, MUIA_Disabled, !has);
-}
-
-static void scan(Object *list, const char *path)
-{
-    struct FileInfoBlock *fib;
-    BPTR lock;
-    int count = 0;
-    DoMethod(list, MUIM_List_Clear);
-    if (!(lock = Lock((STRPTR)path, ACCESS_READ))) {
-        DoMethod(list, MUIM_List_InsertSingle, (ULONG)"(directory not found)", MUIV_List_Insert_Bottom);
-        return;
-    }
-    if ((fib = AllocDosObject(DOS_FIB, NULL)) != NULL) {
-        if (Examine(lock, fib))
-            while (ExNext(lock, fib)) {
-                int l = strlen((char *)fib->fib_FileName);
-                if (fib->fib_DirEntryType >= 0) continue;
-                if (l > 5 && !Stricmp((STRPTR)fib->fib_FileName + l - 5, (STRPTR)".info")) continue;
-                DoMethod(list, MUIM_List_InsertSingle, (ULONG)fib->fib_FileName, MUIV_List_Insert_Sorted);
-                count++;
-            }
-        FreeDosObject(DOS_FIB, fib);
-    }
-    UnLock(lock);
-    if (!count) DoMethod(list, MUIM_List_InsertSingle, (ULONG)"(empty)", MUIV_List_Insert_Bottom);
-}
-
-static void sel_clear(Object *t)
-{
-    set(t, MUIA_Text_Contents, (ULONG)"\33c(no selection)");
-}
-
-HOOK(refresh_func)
-{
-    (void)h; (void)o; (void)args;
-    scan(lst_storage, PATH_STORAGE);
-    scan(lst_devs, PATH_DEVS);
-    devs_buttons();
-    sel_clear(txt_storage);
-    sel_clear(txt_devs);
-    return 0;
-}
-HOOKDEF(refresh_hook, refresh_func);
-
-HOOK(sel_func)                           /* 0: the storage list, 1: DEVS: */
-{
-    int i = (int)args[0];
-    Object *l = i ? lst_devs : lst_storage;
-    char *e = NULL, dev[128], ver[256];
-    (void)h; (void)o;
-    DoMethod(l, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
-    if (!e) return 0;
-    if (device_name(e, i ? PATH_DEVS : PATH_STORAGE, dev, sizeof(dev)))
-        snprintf(sel_txt[i], sizeof(sel_txt[i]), "\33c\33b%s", device_version(dev, ver, sizeof(ver)) ? ver : dev);
-    else
-        snprintf(sel_txt[i], sizeof(sel_txt[i]), "\33c\33b%s", e);
-    set(i ? txt_devs : txt_storage, MUIA_Text_Contents, (ULONG)sel_txt[i]);
-    return 0;
-}
-HOOKDEF(sel_hook, sel_func);
-
-HOOK(add_func)                           /* the file and its icon into DEVS:NetInterfaces */
-{
-    char *e = NULL, cmd[600];
-    (void)h; (void)o; (void)args;
-    DoMethod(lst_storage, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
-    if (!real_entry(e)) return 0;
-    snprintf(cmd, sizeof(cmd), "Copy \"%s/%s\" \"%s/%s\" QUIET", PATH_STORAGE, e, PATH_DEVS, e);
-    if (run_quiet(cmd) == 0) {
-        snprintf(cmd, sizeof(cmd), "Copy \"%s/%s.info\" \"%s/%s.info\" QUIET", PATH_STORAGE, e, PATH_DEVS, e);
-        run_quiet(cmd);
-    }
-    scan(lst_devs, PATH_DEVS);
-    devs_buttons();
-    sel_clear(txt_devs);
-    return 0;
-}
-HOOKDEF(add_hook, add_func);
-
-HOOK(delete_func)                        /* the file and its icon out of DEVS:NetInterfaces */
-{
-    char *e = NULL, path[300];
-    (void)h; (void)o; (void)args;
-    DoMethod(lst_devs, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
-    if (!real_entry(e)) return 0;
-    snprintf(path, sizeof(path), "%s/%s", PATH_DEVS, e);
-    DeleteFile((STRPTR)path);
-    snprintf(path, sizeof(path), "%s/%s.info", PATH_DEVS, e);
-    DeleteFile((STRPTR)path);
-    scan(lst_devs, PATH_DEVS);
-    devs_buttons();
-    sel_clear(txt_devs);
-    return 0;
-}
-HOOKDEF(delete_hook, delete_func);
 
 /* ---- EditInterface's window ------------------------------------------------------------------------------- */
 
@@ -778,13 +623,16 @@ static Object *eif_check(Object **o)
 #define EIF_IP "0123456789."
 #define EIF_NUM "0123456789"
 
-/* EditInterface <name>: its window on the file DEVS:NetInterfaces/<name> */
-static void eif_open(const char *name)
+/* EditInterface <path>: its window on that interface file; the interface's name is the file's name */
+static void eif_open(const char *path)
 {
     Object *save, *cancel;
+    const char *name = path, *c;
     if (ew) eif_close_func(&eif_close_hook, NULL, NULL);  /* one at a time: the other one, unsaved, goes */
+    for (c = path; *c; c++)
+        if (*c == '/' || *c == ':') name = c + 1;
     snprintf(e_name, sizeof e_name, "%s", name);
-    snprintf(e_path, sizeof e_path, "%s/%s", PATH_DEVS, name);
+    snprintf(e_path, sizeof e_path, "%s", path);
     eif_defaults(&ecfg);
     if (!eif_load(e_path, eif_parse_if)) {
         MUI_Request(app, win, 0, (STRPTR)"EditInterface", (STRPTR)"*_OK", (STRPTR)"Cannot read %s", (ULONG)e_path);
@@ -853,28 +701,193 @@ static void eif_open(const char *name)
     set(ew, MUIA_Window_Open, TRUE);
 }
 
-HOOK(edit_func)                          /* Edit, a double-click on the right list: EditInterface on that file */
-{
-    char *e = NULL;
-    (void)h; (void)o; (void)args;
-    DoMethod(lst_devs, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
-    if (!real_entry(e)) return 0;
-    eif_open(e);
-    return 0;
-}
-HOOKDEF(edit_hook, edit_func);
-
 /* About EditInterface... (its About requester) */
 HOOK(eif_about_func)
 {
     (void)h; (void)o; (void)args;
     if (!MUI_Request(app, win, 0, (STRPTR)"About EditInterface", (STRPTR)"*_OK|_GitHub",
-                     (STRPTR)"EditInterface 1.2\n\nRoadshow network interface editor\n\nAuthor: Renaud Schweingruber\n"
+                     (STRPTR)"EditInterface " EIF_VERSION "\n\nRoadshow network interface editor\n\nAuthor: Renaud Schweingruber\n"
                              "Email: renaud.schweingruber@protonmail.com\nGitHub: https://github.com/TuKo1982/EditInterface"))
         run_quiet("OpenURL https://github.com/TuKo1982/EditInterface");
     return 0;
 }
 HOOKDEF(eif_about_hook, eif_about_func);
+
+/* ==== shared P2 EditInterface window (UniPrefs module, NetIfManager, EditInterface): end */
+
+/* ==== shared P3 NetIfManager page (UniPrefs module, NetIfManager): begin */
+
+static Object *lst_storage, *lst_devs, *txt_storage, *txt_devs, *btn_delete, *btn_edit;
+static char sel_txt[2][300];
+
+/* the device= line of an interface file */
+static int device_name(const char *ifname, const char *dir, char *dev, int len)
+{
+    char path[256], line[256];
+    BPTR fh;
+    int found = 0;
+    snprintf(path, sizeof(path), "%s/%s", dir, ifname);
+    if (!(fh = Open((STRPTR)path, MODE_OLDFILE))) return 0;
+    while (FGets(fh, (STRPTR)line, sizeof(line))) {
+        if (!Strnicmp((STRPTR)line, (STRPTR)"device=", 7)) {
+            char *p = line + 7;
+            int l = strlen(p);
+            while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r' || p[l - 1] == ' ')) p[--l] = 0;
+            snprintf(dev, len, "%s", p);
+            found = 1;
+            break;
+        }
+    }
+    Close(fh);
+    return found;
+}
+
+/* "ethernet.device 4.372": what Version says of DEVS:Networks/<device> */
+static int device_version(const char *dev, char *ver, int len)
+{
+    static const char tmp[] = "T:netifmgr_ver.tmp";
+    char cmd[256], line[256];
+    BPTR fh;
+    int found = 0;
+    snprintf(cmd, sizeof(cmd), "Version DEVS:Networks/%s >%s", dev, tmp);
+    run_quiet(cmd);
+    if ((fh = Open((STRPTR)tmp, MODE_OLDFILE)) != 0) {
+        if (FGets(fh, (STRPTR)line, sizeof(line))) {
+            int l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = 0;
+            snprintf(ver, len, "%s", line);
+            found = 1;
+        }
+        Close(fh);
+    }
+    DeleteFile((STRPTR)tmp);
+    return found;
+}
+
+static int real_entry(const char *e)
+{
+    return e && strcmp(e, "(empty)") && strcmp(e, "(directory not found)");
+}
+
+static void devs_buttons(void)
+{
+    char *e = NULL;
+    LONG n = 0;
+    int has = 0;
+    get(lst_devs, MUIA_List_Entries, &n);
+    if (n > 0) {
+        DoMethod(lst_devs, MUIM_List_GetEntry, 0, (ULONG)&e);
+        has = real_entry(e);
+    }
+    set(btn_delete, MUIA_Disabled, !has);
+    set(btn_edit, MUIA_Disabled, !has);
+}
+
+static void scan(Object *list, const char *path)
+{
+    struct FileInfoBlock *fib;
+    BPTR lock;
+    int count = 0;
+    DoMethod(list, MUIM_List_Clear);
+    if (!(lock = Lock((STRPTR)path, ACCESS_READ))) {
+        DoMethod(list, MUIM_List_InsertSingle, (ULONG)"(directory not found)", MUIV_List_Insert_Bottom);
+        return;
+    }
+    if ((fib = AllocDosObject(DOS_FIB, NULL)) != NULL) {
+        if (Examine(lock, fib))
+            while (ExNext(lock, fib)) {
+                int l = strlen((char *)fib->fib_FileName);
+                if (fib->fib_DirEntryType >= 0) continue;
+                if (l > 5 && !Stricmp((STRPTR)fib->fib_FileName + l - 5, (STRPTR)".info")) continue;
+                DoMethod(list, MUIM_List_InsertSingle, (ULONG)fib->fib_FileName, MUIV_List_Insert_Sorted);
+                count++;
+            }
+        FreeDosObject(DOS_FIB, fib);
+    }
+    UnLock(lock);
+    if (!count) DoMethod(list, MUIM_List_InsertSingle, (ULONG)"(empty)", MUIV_List_Insert_Bottom);
+}
+
+static void sel_clear(Object *t)
+{
+    set(t, MUIA_Text_Contents, (ULONG)"\33c(no selection)");
+}
+
+HOOK(refresh_func)
+{
+    (void)h; (void)o; (void)args;
+    scan(lst_storage, PATH_STORAGE);
+    scan(lst_devs, PATH_DEVS);
+    devs_buttons();
+    sel_clear(txt_storage);
+    sel_clear(txt_devs);
+    return 0;
+}
+HOOKDEF(refresh_hook, refresh_func);
+
+HOOK(sel_func)                           /* 0: the storage list, 1: DEVS: */
+{
+    int i = (int)args[0];
+    Object *l = i ? lst_devs : lst_storage;
+    char *e = NULL, dev[128], ver[256];
+    (void)h; (void)o;
+    DoMethod(l, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
+    if (!e) return 0;
+    if (device_name(e, i ? PATH_DEVS : PATH_STORAGE, dev, sizeof(dev)))
+        snprintf(sel_txt[i], sizeof(sel_txt[i]), "\33c\33b%s", device_version(dev, ver, sizeof(ver)) ? ver : dev);
+    else
+        snprintf(sel_txt[i], sizeof(sel_txt[i]), "\33c\33b%s", e);
+    set(i ? txt_devs : txt_storage, MUIA_Text_Contents, (ULONG)sel_txt[i]);
+    return 0;
+}
+HOOKDEF(sel_hook, sel_func);
+
+HOOK(add_func)                           /* the file and its icon into DEVS:NetInterfaces */
+{
+    char *e = NULL, cmd[600];
+    (void)h; (void)o; (void)args;
+    DoMethod(lst_storage, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
+    if (!real_entry(e)) return 0;
+    snprintf(cmd, sizeof(cmd), "Copy \"%s/%s\" \"%s/%s\" QUIET", PATH_STORAGE, e, PATH_DEVS, e);
+    if (run_quiet(cmd) == 0) {
+        snprintf(cmd, sizeof(cmd), "Copy \"%s/%s.info\" \"%s/%s.info\" QUIET", PATH_STORAGE, e, PATH_DEVS, e);
+        run_quiet(cmd);
+    }
+    scan(lst_devs, PATH_DEVS);
+    devs_buttons();
+    sel_clear(txt_devs);
+    return 0;
+}
+HOOKDEF(add_hook, add_func);
+
+HOOK(delete_func)                        /* the file and its icon out of DEVS:NetInterfaces */
+{
+    char *e = NULL, path[300];
+    (void)h; (void)o; (void)args;
+    DoMethod(lst_devs, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
+    if (!real_entry(e)) return 0;
+    snprintf(path, sizeof(path), "%s/%s", PATH_DEVS, e);
+    DeleteFile((STRPTR)path);
+    snprintf(path, sizeof(path), "%s/%s.info", PATH_DEVS, e);
+    DeleteFile((STRPTR)path);
+    scan(lst_devs, PATH_DEVS);
+    devs_buttons();
+    sel_clear(txt_devs);
+    return 0;
+}
+HOOKDEF(delete_hook, delete_func);
+
+HOOK(edit_func)                          /* Edit, a double-click on the right list: EditInterface on that file */
+{
+    char *e = NULL, path[300];
+    (void)h; (void)o; (void)args;
+    DoMethod(lst_devs, MUIM_List_GetEntry, MUIV_List_GetEntry_Active, (ULONG)&e);
+    if (!real_entry(e)) return 0;
+    snprintf(path, sizeof path, "%s/%s", PATH_DEVS, e);
+    eif_open(path);
+    return 0;
+}
+HOOKDEF(edit_hook, edit_func);
 
 static Object *string_list(void)
 {
@@ -939,7 +952,7 @@ HOOK(about_func)
 }
 HOOKDEF(about_hook, about_func);
 
-/* ==== shared with the UniPrefs module: end =================================================================== */
+/* ==== shared P3 NetIfManager page (UniPrefs module, NetIfManager): end */
 
 /* ---- the standalone program: menu, window, Quit -------------------------------------------------------------- */
 
